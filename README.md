@@ -1,103 +1,150 @@
 # blood-http
 
-An HTTP/1.1 and TLS 1.3 engine in [Blood](https://blood-lang.org), written as an `engine` entry for
-[HttpArena](https://github.com/http-arena/HttpArena). It talks to io_uring through raw system calls;
-there is no C and no library besides Blood's own.
+An HTTP/1.1 and TLS 1.3 server library for [Blood](https://blood-lang.org), on raw io_uring. It runs any
+`http.App`, the application interface of Blood's own `http` package.
+
+```blood
+namespace hello
+
+layer App: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/hello/{name}", 0)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        http.Response.text(200, "hello ${req.param(0) ?? "you"}\n")
+    }
+}
+
+pub fn main() -> u8 { provide { std.sys.Host, bh.Sys, App } { bh.run(bh.Settings { port: 8080 }) } }
+```
+
+`package.blood`, for Blood 0.0.22; run `blood pkg lock` after writing it:
+
+```blood
+Package {
+    name: "hello"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep {
+            name: "bh"
+            source: .Git { url: "https://github.com/Vivalldi/blood-http.git", rev: "<commit>" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+            allow_ffi: true
+        }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+It needs Linux 6.1 or later on x86-64 with AVX2, and io_uring allowed: Docker's default seccomp profile
+blocks it, so run containers with `--security-opt seccomp=unconfined` or a profile that has it, and
+`--ulimit memlock=-1:-1`.
 
 > [!WARNING]
-> A benchmark engine, not a server for the public internet. The `tls` package it uses is, in its
-> authors' words, early pre-alpha and unaudited, and idle connections are never timed out.
+> TLS is Blood's own `tls` package. In its authors' words it is early pre-alpha and unaudited. If that
+> matters to you, leave `tls_port` at 0 and put a proxy that ends TLS in front.
 
-## Endpoints
+## Settings
 
-| Port | Request | Answer |
-|---|---|---|
-| 8080 | `GET`, `POST /baseline11?a=…&b=…` | the sum of the query's numbers and the body's |
-| 8080 | `GET /delay/{ms}` | the number, after that many milliseconds |
-| 8080 | `POST /json?k=…` | the document, with every array reversed and rotated right by `k` |
-| 8081 | `GET /json/{count}?m=…` | the first `count` items of `/data/dataset.json` with their totals |
-| 8081 | `POST /echo` | the body |
+Fields of `bh.Settings`. `bh.run` lets the environment override each; `bh.serve` takes them as they are.
 
-Both ports serve every route. 8081 opens only if `/certs/server.crt` and `/certs/server.key` are there.
+| Field | Environment | Default | |
+|---|---|---|---|
+| `address` | `BH_ADDRESS` | `0.0.0.0` | an IPv4 address, or `::` for IPv4 and IPv6 |
+| `port` | `BH_PORT` | 8080 | 0 for no plain HTTP |
+| `tls_port` | `BH_TLS_PORT` | 0 | 0 for no HTTPS |
+| `cert`, `key` | `BH_CERT`, `BH_KEY` | | PEM files |
+| `workers` | `BH_WORKERS` | 0 | 0 for one per CPU, by affinity and cgroup quota |
+| `pin` | `BH_PIN` | true | a CPU for each worker, if there are as many |
+| `connections` | `BH_CONNECTIONS` | 0 | per worker; 0 for what the descriptor limit allows |
+| `max_body` | `BH_MAX_BODY` | 1 MiB | a longer body is a 413 |
+| `idle_ms` | `BH_IDLE_MS` | 75 s | without a request |
+| `request_ms` | `BH_REQUEST_MS` | 30 s | for one request, or a TLS handshake, to arrive |
+| `send_ms` | `BH_SEND_MS` | 60 s | for the peer to take a response |
+| `grace_ms` | `BH_GRACE_MS` | 10 s | for connections to finish when stopping |
+| `stats_path` | `BH_STATS_PATH` | | a path that serves counters for Prometheus, to anyone who can reach the port |
+
+## Running it
+
+- `SIGTERM` or `SIGINT` stops accepting, finishes what is under way within `grace_ms`, and exits with 0.
+  A second one ends it at once.
+- `SIGHUP` starts new workers with the certificate as it is now, and lets the old ones finish. If the new
+  certificate can't be used, nothing changes. The program itself isn't reloaded.
+- A worker that dies, for example because a handler trapped, is replaced. Its own connections are lost.
+- Bad settings, a port in use or an unusable certificate end the program with 1 and a line on stderr.
+
+**Workers are processes.** What an app keeps in memory, each worker has its own copy of, made at the
+start. Keep shared state in a database or the like, or set `workers` to 1. A handler that blocks holds up
+its worker's other connections; `bh.delay(mut req, ms)` delays a response without that.
+
+## Handlers on the engine's interface
+
+`bh.serve_raw` and `bh.run_raw` take a `bh.Raw` layer instead of an `http.App`. Its `route` finds the
+request as positions in the text it came in, and appends the response to the connection's output. It saves
+the router and the values between, and gives up their convenience. `arena/src/tuned.blood` is an example.
+
+## Limits
+
+- No HTTP/2, compression, WebSocket, streamed bodies, client certificates or access log.
+- A request head may have 16 KiB, a request line included.
+- Connections are spread over workers by the kernel's hash. When one runs out of slots, those it is given
+  wait until one closes, even if other workers have room.
+- `CONNECT` and unknown methods are a 501.
 
 ## How it works
 
-- **One process per CPU**, sharing nothing. Each has its own listeners, ring, buffers and timers.
+- **One process per CPU**, sharing nothing but counters. A supervisor owns the listening sockets.
 - **One system call per round.** Accepts and receives are multishot, receives land in provided buffers,
   sockets are direct descriptors, and everything a round produces goes in with the next wait.
-- **Requests are parsed where they landed.** Only an incomplete one is copied, to wait for its rest.
-- **Small responses are written side by side** and sent without a completion. Pipelined ones share a send.
-- **An idle connection costs 32 bytes** of the server's memory, before the kernel's.
-- **A peer that doesn't read is paused** once it has 4 MiB of answers waiting.
-- **`/json` builds a document**: nodes, decoded strings and numbers of its own. The answer is written
-  from that, never from the request's text. Nothing is kept between requests.
+- **Small responses leave side by side** in quiet sends without a completion. Pipelined ones share a send.
+- **Raw memory stays at the kernel's edge.** Whole blocks are copied in and out of shared buffers in
+  `src/mem.blood`. Parsing, routing, JSON and connection state use ordinary checked memory.
+- **A peer that doesn't read is paused**, and dropped after `send_ms`.
 
 | File | |
 |---|---|
-| `src/main.blood` | processes, pinning, listeners |
-| `src/ring.blood` | io_uring |
-| `src/worker.blood` | connections, input, output, the loop |
-| `src/http.blood` | request parser |
-| `src/routes.blood` | endpoints |
-| `src/json.blood` | JSON document model |
+| `src/serve.blood` | settings, supervisor, listeners |
+| `src/worker.blood` | connections, deadlines, the loop |
+| `src/host.blood` | `http.App` on the engine |
+| `src/http.blood`, `src/reply.blood` | request parser; heads, refusals and counters |
+| `src/ring.blood`, `src/mem.blood` | io_uring; system calls and raw memory |
 | `src/timers.blood` | delays |
+| `src/json.blood` | `bh.Json`, a JSON document to parse, change and write |
 | `src/tls.blood` | TLS connections |
-| `src/mem.blood` | raw memory, system calls, decimal output |
+| `src/tls/` | Blood's `tls` package from v0.0.22 with `tools/tls.patch`, as `tools/vendor-tls.sh` makes it |
+| `arena/` | the HttpArena entries |
 
-## Build and run
-
-Needs Linux 6.1 or later on x86-64 with AVX2, and io_uring allowed (`--security-opt seccomp=unconfined`).
-
-```sh
-docker build -t blood-http .
-docker run --network host --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \
-    -v /path/to/data:/data:ro -v /path/to/certs:/certs:ro blood-http
-```
-
-Without Docker, with Blood 0.0.22, clang and lld installed:
+## Tests
 
 ```sh
-./fetch-tls.sh
-blood build bh.main -o bin/bloodhttp --lto full --opt 3
-blood test                                             # unit tests
-./bin/bloodhttp &
-python3 tests/plain.py && python3 tests/secure.py      # edge cases against the running server
+blood test                                               # parser, JSON, timers, dates
+blood build arena.standard.main -o bin/standard --lto full --opt 3
+python3 tests/lifecycle.py bin/standard                  # deadlines, stopping, reloading, crashes
+./bin/standard & python3 tests/plain.py; python3 tests/secure.py    # needs /certs and /data
 ```
 
-## Departures to declare
+## HttpArena
 
-- **CPU affinity**: one process pinned to each CPU the container may use.
-- **Build**: `--lto full --opt 3`. Blood's default CPU target, x86-64-v3, is kept.
-- **Limits**: the descriptor limit is raised to its hard limit. Each process has at least 24,576
-  connection slots, or as many as that limit allows.
-- **Patched library**: `fetch-tls.sh` fetches Blood's `tls` package at a pinned commit and applies
-  `tls.patch`, which
-  1. lets the server present a self-signed certificate marked as a CA, as HttpArena's is;
-  2. ignores a server name that is an IP address, which wrk sends, instead of ending the handshake.
-- **TLS records** are sealed in userspace. Kernel TLS is not used.
-
-## Known limits
-
-- No idle or header timeouts, HTTP/2, compression, or `/static`.
-- Header blocks end at 16 KiB, bodies at 2 MiB, JSON nesting at 512 levels.
-- When one process runs out of slots, connections the kernel hands it wait until one closes, even if
-  other processes have room.
+Two entries for [HttpArena](https://github.com/http-arena/HttpArena) are built from this repository.
+`blood-http` is an `http.App`; `blood-http-tuned` has the same settings and JSON code with `bh.Raw`
+handlers. `arena/export.sh` assembles both directories, with this library pinned to a commit.
 
 ## Measured so far
 
-On a shared 4-CPU cloud VM (Xeon, 2.1 GHz, Linux 6.18), with the load generator on the same machine.
-Three interleaved runs, each server on the same single CPU, nginx 1.24 returning a constant string:
+On a shared 4-CPU cloud VM (Linux 6.18), each server on the same single CPU, the load generator on the
+other three, three interleaved rounds. nginx 1.24 returned a constant string.
 
-| requests/s | blood-http | nginx |
-|---|---|---|
-| `GET /baseline11`, 512 connections kept alive | 152–175 K | 109–119 K |
-| the same, a new connection every 10 requests | 107–122 K | 56–69 K |
+| requests/s | `blood-http` | `blood-http-tuned` | nginx |
+|---|---|---|---|
+| `GET /baseline11`, 512 connections kept alive | 152–188 K | 157–193 K | 117–138 K |
 
-At most 0.3 µs of each kept-alive request is spent in this program; the other 5–6 µs are the kernel's.
-**None of this predicts a rank on HttpArena's hardware**, where it has not run yet.
-
-## Submitting
-
-Copy `Dockerfile`, `README.md`, `meta.json`, `fetch-tls.sh`, `tls.patch`, `package.blood`, `package.lock`,
-`workspace.blood` and `src/` to `frameworks/blood-http/` in a fork of HttpArena, then run
-`./scripts/validate.sh blood-http`.
+With a new connection every 10 requests, the two served 119–140 K and nginx 98–109 K. 36,000 idle
+connections took 6 MB of the server's memory, besides the kernel's. **None of this predicts a rank on
+HttpArena's hardware**, where neither has run yet, and a million connections haven't been tried.
