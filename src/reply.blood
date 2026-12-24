@@ -1,0 +1,109 @@
+/// Responses the engine writes itself, their heads, and its counters.
+namespace bh
+
+priv const STATUS_OK: str = "HTTP/1.1 200 OK\r\n"
+
+// Counters, 8 bytes each. Every worker has 64 bytes of its own.
+priv const S_ACCEPTED: u64 = 0
+priv const S_REQUESTS: u64 = 8
+priv const S_REFUSED: u64 = 16
+priv const S_TIMEOUTS: u64 = 24
+priv const S_LIVE: u64 = 32
+priv const S_BYTES: u64 = 64
+
+@inline(always) @overflow(wrap)
+pub fn Worker.count(w: Worker, at: u64, n: u64) needs { Sys } { w64(w.stats + at, r64(w.stats + at) + n) }
+
+/// Writes the head of a `200` whose body, `n` bytes of `content_type`, the caller appends to `w.wire`.
+@inline
+pub fn Worker.begin(mut w: Worker, content_type: str, n: u64) {
+    w.wire.push_bytes(w.ok.view_of())
+    w.wire.push_str("Content-Type: ")
+    w.wire.push_str(content_type)
+    w.wire.push_str("\r\nContent-Length: ")
+    w.wire.push_u64(n)
+    w.end_head()
+}
+
+@inline
+priv fn Worker.end_head(mut w: Worker) { w.wire.push_str(if w.req.close { "\r\nConnection: close\r\n\r\n" } else { "\r\n\r\n" }) }
+
+/// Answers with a status and no body.
+@overflow(wrap)
+pub fn Worker.refuse(mut w: Worker, status: u64) {
+    let reason: str = match status {
+        400 => "Bad Request"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        408 => "Request Timeout"
+        413 => "Content Too Large"
+        414 => "URI Too Long"
+        431 => "Request Header Fields Too Large"
+        501 => "Not Implemented"
+        505 => "HTTP Version Not Supported"
+        _ => "Error"
+    }
+    w.wire.push_str("HTTP/1.1 ")
+    w.wire.push_u64(status)
+    w.wire.push_byte(' ')
+    w.wire.push_str(reason)
+    w.wire.push_str("\r\n")
+    w.wire.push_bytes(w.date.view_of())
+    w.wire.push_str("Content-Length: 0")
+    w.end_head()
+}
+
+@inline(always)
+pub fn Worker.is_stats(w: Worker) -> bool {
+    let path = w.settings.stats_path
+    path.len() > 0 && w.req.path_len == path.len() && std.bytes.eq(w.request.rx.view_range(w.req.path, w.req.path + path.len()), path)
+}
+
+/// Every worker's counters added up, in the text format Prometheus reads.
+@overflow(wrap)
+pub fn Worker.answer_stats(mut w: Worker) needs { Sys } {
+    if w.req.method != 1 { w.refuse(405); return }
+    let sum: [u64; 5] = [0; 5]
+    for i in 0..w.settings.workers {
+        for k in 0..5 { sum[k] += r64(w.all_stats + i * S_BYTES + k * 8) }
+    }
+    let text = "# TYPE bh_connections_total counter\nbh_connections_total ${sum[0]}\n# TYPE bh_requests_total counter\nbh_requests_total ${sum[1]}\n# TYPE bh_refused_total counter\nbh_refused_total ${sum[2]}\n# TYPE bh_timeouts_total counter\nbh_timeouts_total ${sum[3]}\n# TYPE bh_connections_open gauge\nbh_connections_open ${sum[4]}\n"
+    w.begin("text/plain; version=0.0.4", text.len())
+    w.wire.push_str(text)
+}
+
+/// Once a second: writes the date again.
+@overflow(wrap)
+pub fn Worker.tick(mut w: Worker, now: u64) needs { Sys } {
+    w.second = now / 1_000_000_000
+    let _ = Sys.sc(228, 0, w.clock, 0, 0, 0, 0)
+    w.date.clear()
+    w.date.push_str(date_line(r64(w.clock)))
+    w.ok.clear()
+    w.ok.push_str(STATUS_OK)
+    w.ok.push_bytes(w.date.view_of())
+}
+
+/// The `Date` header for a Unix time.
+@overflow(wrap)
+priv fn date_line(unix: u64) -> str {
+    let days = unix / 86_400
+    let rest = unix % 86_400
+    // Civil date from a day count, in years that start in March.
+    let z = days + 719_468
+    let era = z / 146_097
+    let doe = z % 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1u64 } else { 0 })
+    let names = "ThuFriSatSunMonTueWed"
+    let months = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    let d = days % 7 * 3
+    let m = (month - 1) * 3
+    "Date: ${names[d..d + 3]}, ${two(day)} ${months[m..m + 3]} ${year} ${two(rest / 3600)}:${two(rest / 60 % 60)}:${two(rest % 60)} GMT\r\n"
+}
+
+priv fn two(x: u64) -> str { if x < 10 { "0${x}" } else { "${x}" } }

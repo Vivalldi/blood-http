@@ -1,23 +1,21 @@
 namespace bh
 
 test "delays end in order of their deadlines" {
-    provide { Sys, std.Unsafe } {
-        let t = Timers.new(512)
-        let seed: u64 = 7
-        for i in 0..500 {
-            seed = (seed * 48_271) % 2_147_483_647
-            t.add(i, seed % 1000, seed % 1000)
-            if i % 7 == 0 { t.start_pending(0) }
-        }
-        t.start_pending(0)
-        let last: u64 = 0
-        for _ in 0..500 {
-            let due = t.next()
-            let (_, ms) = t.pop()
-            assert ms == due
-            assert due >= last
-            last = due
-        }
-        assert t.next() == std.u64.MAX
+    let t = Timers {}
+    let seed: u64 = 7
+    for i in 0..500 {
+        seed = (seed * 48_271) % 2_147_483_647
+        t.add(i, seed % 1000, seed % 1000)
+        if i % 7 == 0 { t.start_pending(0) }
     }
+    t.start_pending(0)
+    let last: u64 = 0
+    for _ in 0..500 {
+        let due = t.next()
+        let (_, ms) = t.pop()
+        assert ms == due
+        assert due >= last
+        last = due
+    }
+    assert t.next() == std.u64.MAX
 }

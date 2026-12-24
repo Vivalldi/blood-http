@@ -1,7 +1,7 @@
-/// A JSON document model: parse a body into a tree of nodes that owns its strings, reorder its
-/// arrays, and serialize the tree. Nothing in the output is copied from the request's text.
+/// A JSON document of any shape: parse a body into a tree of nodes that owns its strings, change it,
+/// and serialize the tree. Nothing in the output is copied from the request's text.
 ///
-/// A node is 16 bytes: `tag | count << 8`, then a payload.
+/// A node is two words: `tag | count << 8`, then a payload.
 ///
 /// | tag | payload |
 /// |---|---|
@@ -25,191 +25,148 @@ priv const OBJECT: u64 = 9
 
 priv const MAX_DEPTH: u64 = 512
 
+@derive(Copy)
+priv struct Node { head: u64, load: u64 }
+
 pub struct Json {
-    priv nodes: u64 = 0
-    priv node_n: u64 = 0
-    priv text: u64 = 0
+    priv nodes: Vec<Node> = []
+    priv text: std.bytes.Bytes
     priv text_n: u64 = 0
-    /// Array entries as node numbers, in document order after any reordering.
-    priv kids: u64 = 0
-    priv kid_n: u64 = 0
+    /// Array entries as node numbers. Moving them moves the entries.
+    priv kids: Vec<u32> = []
     /// Entries of the arrays still open.
-    priv open: u64 = 0
-    priv open_n: u64 = 0
-    priv end: u64 = 0
+    priv open: Vec<u32> = []
     priv depth: u64 = 0
     priv floats: u64 = 0
-    /// Rotation for every array, or MAX to leave them alone.
-    priv turn: u64 = 0
-    priv digits: std.bytes.Bytes
-    priv check: std.bytes.Bytes
+    /// The text being parsed, a NUL that stops every scan, and slack for wide loads.
+    priv input: std.bytes.Bytes
 }
 
-/// Reserves room for documents of up to `max` bytes. Pages cost nothing until a document needs them.
-pub fn Json.new(max: u64) -> Json needs { Sys } {
-    Json {
-        nodes: pages((max + 2) * 16)
-        text: pages(max + 4096)
-        kids: pages((max + 2) * 4)
-        open: pages((max + 2) * 4)
-        digits: std.bytes.Bytes.zeroed(1100)
-        check: std.bytes.Bytes.new()
-    }
-}
+pub fn Json.new() -> Json { Json { text: std.bytes.Bytes.new(), input: std.bytes.Bytes.new() } }
+
+@inline(always)
+priv fn Json.add(mut j: Json, head: u64, load: u64) { j.nodes.push(Node { head, load }) }
 
 @inline(always) @overflow(wrap)
-pub fn Json.add(mut j: Json, a: u64, b: u64) needs { std.Unsafe } {
-    let at = j.nodes + j.node_n * 16
-    w64(at, a)
-    w64(at + 8, b)
-    j.node_n += 1
-}
-
-@inline(always) @overflow(wrap)
-priv fn skip_space(a: u64) -> u64 needs { std.Unsafe } {
+priv fn skip_space(t: [u8], a: u64) -> u64 {
     let i = a
     while true {
-        let c = r8(i)
+        let c = t[i]
         if c > ' ' || (c != ' ' && c != '\n' && c != '\r' && c != '\t') { return i }
         i += 1
     }
     i
 }
 
-/// Parses the document at `[p, p + n)`, rotating arrays by `turn`. The byte at `p + n` is
-/// overwritten and restored, so that no scan runs off the end.
+/// Parses `text`, or says that it isn't JSON.
 @overflow(wrap)
-pub fn Json.parse(mut j: Json, p: u64, n: u64, turn: u64) -> bool needs { Sys, std.Unsafe } {
-    j.node_n = 0
+pub fn Json.read(mut j: Json, text: [u8]) -> bool {
+    let n = text.len()
+    j.nodes.clear()
+    j.kids.clear()
+    j.open.clear()
     j.text_n = 0
-    j.kid_n = 0
-    j.open_n = 0
     j.depth = 0
     j.floats = 0
-    j.turn = turn
-    j.end = p + n
-    if n == 0 { return false }
-    let saved = r8(p + n)
-    w8(p + n, 0)
-    defer w8(p + n, saved)
-    // One pass decides whether there is any UTF-8 to validate.
-    let seen = std.simd.u8x32.splat(0)
-    let i: u64 = 0
-    while i + 32 <= n { seen = seen | rv(p + i); i += 32 }
-    let high = (seen >= std.simd.u8x32.splat(0x80)).bitmask() != 0
-    while i < n { high = high || r8(p + i) >= 0x80; i += 1 }
-    if high {
-        if j.check.len() < n { j.check.resize(n, 0) }
-        let _ = Sys.get(mut j.check.slice_mut(0, n), p, n)
-        if !std.bytes.is_valid_utf8(j.check.view_of()[0..n]) { return false }
-    }
-    let at = j.value(skip_space(p))
-    at != 0 && skip_space(at) == j.end
+    if n == 0 || n > 0x7fff_ffff { return false }
+    if !std.bytes.is_valid_utf8(text) { return false }
+    // Strings never come out longer than they went in.
+    if j.text.len() < n + 64 { j.text.resize(n + 64, 0) }
+    let input = std.mem.replace<std.bytes.Bytes>(mut j.input, std.bytes.Bytes.new())
+    input.clear()
+    input.push_bytes(text)
+    input.resize(n + 64, 0)
+    let t = input.view_of()
+    let at = j.value(t, n, skip_space(t, 0))
+    let good = at != 0 && skip_space(t, at) == n
+    j.input = input
+    good
 }
 
-/// Parses the value at `i` and returns the address after it, or 0 if it isn't one.
+/// Parses the value at `i` and returns the position after it, or 0 if it isn't one.
 @overflow(wrap)
-pub fn Json.value(mut j: Json, i: u64) -> u64 needs { Sys, std.Unsafe } {
-    let c = r8(i)
-    if c == '"' { return j.string(i + 1) }
-    if c == '{' { return j.object(i + 1) }
-    if c == '[' { return j.array(i + 1) }
-    if c == '-' || (c >= '0' && c <= '9') { return j.number(i) }
-    let w = r32(i)
+priv fn Json.value(mut j: Json, t: [u8], n: u64, i: u64) -> u64 {
+    let c = t[i]
+    if c == '"' { return j.string(t, n, i + 1) }
+    if c == '{' { return j.object(t, n, i + 1) }
+    if c == '[' { return j.array(t, n, i + 1) }
+    if c == '-' || (c >= '0' && c <= '9') { return j.number(t, i) }
+    let w = std.bytes.load_u32_le(t, i)
     if w == 0x6575_7274 { j.add(TRUE, 0); return i + 4 }
     if w == 0x6c6c_756e { j.add(NULL, 0); return i + 4 }
-    if w == 0x736c_6166 && r8(i + 4) == 'e' { j.add(FALSE, 0); return i + 5 }
+    if w == 0x736c_6166 && t[i + 4] == 'e' { j.add(FALSE, 0); return i + 5 }
     0
 }
 
 @overflow(wrap)
-pub fn Json.object(mut j: Json, from: u64) -> u64 needs { Sys, std.Unsafe } {
-    let me = j.nodes + j.node_n * 16
+priv fn Json.object(mut j: Json, t: [u8], n: u64, from: u64) -> u64 {
+    let me = j.nodes.len()
     j.add(OBJECT, 0)
     j.depth += 1
     if j.depth > MAX_DEPTH { return 0 }
     let count: u64 = 0
-    let i = skip_space(from)
-    if r8(i) == '}' {
+    let i = skip_space(t, from)
+    if t[i] == '}' {
         i += 1
     } else {
         while true {
-            if r8(i) != '"' { return 0 }
-            i = j.string(i + 1)
+            if t[i] != '"' { return 0 }
+            i = j.string(t, n, i + 1)
             if i == 0 { return 0 }
-            i = skip_space(i)
-            if r8(i) != ':' { return 0 }
-            i = j.value(skip_space(i + 1))
+            i = skip_space(t, i)
+            if t[i] != ':' { return 0 }
+            i = j.value(t, n, skip_space(t, i + 1))
             if i == 0 { return 0 }
             count += 1
-            i = skip_space(i)
-            let c = r8(i)
+            i = skip_space(t, i)
+            let c = t[i]
             i += 1
             if c == '}' { break }
             if c != ',' { return 0 }
-            i = skip_space(i)
+            i = skip_space(t, i)
         }
     }
     j.depth -= 1
-    w64(me, OBJECT | (count << 8))
-    w64(me + 8, j.node_n << 32)
+    j.nodes[me] = Node { head: OBJECT | (count << 8), load: j.nodes.len() << 32 }
     i
 }
 
 @overflow(wrap)
-pub fn Json.array(mut j: Json, from: u64) -> u64 needs { Sys, std.Unsafe } {
-    let me = j.nodes + j.node_n * 16
+priv fn Json.array(mut j: Json, t: [u8], n: u64, from: u64) -> u64 {
+    let me = j.nodes.len()
     j.add(ARRAY, 0)
     j.depth += 1
     if j.depth > MAX_DEPTH { return 0 }
-    let base = j.open_n
-    let i = skip_space(from)
-    if r8(i) == ']' {
+    let base = j.open.len()
+    let i = skip_space(t, from)
+    if t[i] == ']' {
         i += 1
     } else {
         while true {
-            w32(j.open + j.open_n * 4, j.node_n.to_u32())
-            j.open_n += 1
-            i = j.value(i)
+            j.open.push(j.nodes.len().to_u32())
+            i = j.value(t, n, i)
             if i == 0 { return 0 }
-            i = skip_space(i)
-            let c = r8(i)
+            i = skip_space(t, i)
+            let c = t[i]
             i += 1
             if c == ']' { break }
             if c != ',' { return 0 }
-            i = skip_space(i)
+            i = skip_space(t, i)
         }
     }
     j.depth -= 1
-    let n = j.open_n - base
-    let src = j.open + base * 4
-    let dst = j.kids + j.kid_n * 4
-    if j.turn == std.u64.MAX || n < 2 {
-        for x in 0..n { w32(dst + x * 4, r32(src + x * 4)) }
-    } else {
-        // Reversed, then rotated right by `turn`: entry x lands on (turn + n - 1 - x) mod n.
-        // The narrow division takes half the time.
-        let to = if j.turn < 0x1_0000_0000 { (j.turn.to_u32() % n.to_u32()).to_u64() } else { j.turn % n }
-        let x = n
-        while x > 0 {
-            x -= 1
-            w32(dst + to * 4, r32(src + x * 4))
-            to += 1
-            if to == n { to = 0 }
-        }
-    }
-    w64(me, ARRAY | (n << 8))
-    w64(me + 8, j.kid_n | (j.node_n << 32))
-    j.kid_n += n
-    j.open_n = base
+    let count = j.open.len() - base
+    j.nodes[me] = Node { head: ARRAY | (count << 8), load: j.kids.len() | (j.nodes.len() << 32) }
+    for x in 0..count { j.kids.push(j.open[base + x]) }
+    j.open.truncate(base)
     i
 }
 
 @inline @overflow(wrap)
-priv fn hex4(a: u64) -> u32 needs { std.Unsafe } {
+priv fn hex4(t: [u8], a: u64) -> u32 {
     let v: u32 = 0
     for x in 0..4 {
-        let c = r8(a + x)
+        let c = t[a + x]
         let l = c | 0x20
         let d = if c >= '0' && c <= '9' { c - '0' } else if l >= 'a' && l <= 'f' { l - 'a' + 10 } else { return 0xffff_ffff }
         v = v * 16 + d.to_u32()
@@ -217,76 +174,79 @@ priv fn hex4(a: u64) -> u32 needs { std.Unsafe } {
     v
 }
 
+@inline(always)
+priv fn put_block(mut out: [u8], v: simd<u8, 32>) { std.simd.u8x32.store(v, mut out, 0) }
+
 /// Decodes the string whose first byte is at `i` into `text`.
 @overflow(wrap)
-pub fn Json.string(mut j: Json, from: u64) -> u64 needs { std.Unsafe } {
+priv fn Json.string(mut j: Json, t: [u8], n: u64, from: u64) -> u64 {
     let i = from
-    let start = j.text + j.text_n
+    let start = j.text_n
     let o = start
     let tag = PLAIN
     let quote = std.simd.u8x32.splat('"')
     let slash = std.simd.u8x32.splat('\\')
     let space = std.simd.u8x32.splat(' ')
     while true {
-        let v = rv(i)
-        wv(o, v)
+        let v = std.simd.u8x32.load(t, i)
+        put_block(mut j.text.slice_mut(o, o + 32), v)
         let m = ((v == quote) | (v == slash) | (v < space)).bitmask()
         if m == 0 {
             i += 32
             o += 32
-            if i >= j.end { return 0 }
+            if i >= n { return 0 }
             continue
         }
-        let t = m.trailing_zeros().to_u64()
-        i += t
-        o += t
-        if i >= j.end { return 0 }
-        let c = r8(i)
+        let skip = m.trailing_zeros().to_u64()
+        i += skip
+        o += skip
+        if i >= n { return 0 }
+        let c = t[i]
         if c == '"' { break }
         if c != '\\' { return 0 }
-        let e = r8(i + 1)
+        let e = t[i + 1]
         i += 2
-        if e == '"' || e == '\\' { w8(o, e); o += 1; tag = ESCAPED }
-        else if e == '/' { w8(o, '/'); o += 1 }
-        else if e == 'n' { w8(o, 10); o += 1; tag = ESCAPED }
-        else if e == 't' { w8(o, 9); o += 1; tag = ESCAPED }
-        else if e == 'r' { w8(o, 13); o += 1; tag = ESCAPED }
-        else if e == 'b' { w8(o, 8); o += 1; tag = ESCAPED }
-        else if e == 'f' { w8(o, 12); o += 1; tag = ESCAPED }
+        if e == '"' || e == '\\' { j.text.set(o, e); o += 1; tag = ESCAPED }
+        else if e == '/' { j.text.set(o, '/'); o += 1 }
+        else if e == 'n' { j.text.set(o, 10); o += 1; tag = ESCAPED }
+        else if e == 't' { j.text.set(o, 9); o += 1; tag = ESCAPED }
+        else if e == 'r' { j.text.set(o, 13); o += 1; tag = ESCAPED }
+        else if e == 'b' { j.text.set(o, 8); o += 1; tag = ESCAPED }
+        else if e == 'f' { j.text.set(o, 12); o += 1; tag = ESCAPED }
         else if e == 'u' {
-            let x = hex4(i)
+            let x = hex4(t, i)
             if x > 0xffff { return 0 }
             i += 4
             if x < 0x80 {
-                w8(o, x.to_u8())
+                j.text.set(o, x.to_u8())
                 o += 1
                 if x < 0x20 || x == 0x22 || x == 0x5c { tag = ESCAPED }
             } else if x < 0x800 {
-                w8(o, (0xc0 | (x >> 6)).to_u8())
-                w8(o + 1, (0x80 | (x & 0x3f)).to_u8())
+                j.text.set(o, (0xc0 | (x >> 6)).to_u8())
+                j.text.set(o + 1, (0x80 | (x & 0x3f)).to_u8())
                 o += 2
             } else if x >= 0xd800 && x < 0xe000 {
                 // A surrogate is half a character: UTF-8 can hold only the pair.
-                if x >= 0xdc00 || r8(i) != '\\' || r8(i + 1) != 'u' { return 0 }
-                let y = hex4(i + 2)
+                if x >= 0xdc00 || t[i] != '\\' || t[i + 1] != 'u' { return 0 }
+                let y = hex4(t, i + 2)
                 if y < 0xdc00 || y > 0xdfff { return 0 }
                 i += 6
                 let z = 0x1_0000 + ((x - 0xd800) << 10) + (y - 0xdc00)
-                w8(o, (0xf0 | (z >> 18)).to_u8())
-                w8(o + 1, (0x80 | ((z >> 12) & 0x3f)).to_u8())
-                w8(o + 2, (0x80 | ((z >> 6) & 0x3f)).to_u8())
-                w8(o + 3, (0x80 | (z & 0x3f)).to_u8())
+                j.text.set(o, (0xf0 | (z >> 18)).to_u8())
+                j.text.set(o + 1, (0x80 | ((z >> 12) & 0x3f)).to_u8())
+                j.text.set(o + 2, (0x80 | ((z >> 6) & 0x3f)).to_u8())
+                j.text.set(o + 3, (0x80 | (z & 0x3f)).to_u8())
                 o += 4
             } else {
-                w8(o, (0xe0 | (x >> 12)).to_u8())
-                w8(o + 1, (0x80 | ((x >> 6) & 0x3f)).to_u8())
-                w8(o + 2, (0x80 | (x & 0x3f)).to_u8())
+                j.text.set(o, (0xe0 | (x >> 12)).to_u8())
+                j.text.set(o + 1, (0x80 | ((x >> 6) & 0x3f)).to_u8())
+                j.text.set(o + 2, (0x80 | (x & 0x3f)).to_u8())
                 o += 3
             }
         } else { return 0 }
     }
     j.add(tag | ((o - start) << 8), j.text_n)
-    j.text_n += o - start
+    j.text_n = o
     i + 1
 }
 
@@ -316,21 +276,21 @@ priv const TENS: [f64; 23] = [
 ]
 
 @overflow(wrap)
-pub fn Json.number(mut j: Json, from: u64) -> u64 needs { Sys, std.Unsafe } {
-    let neg = r8(from) == '-'
+priv fn Json.number(mut j: Json, t: [u8], from: u64) -> u64 {
+    let neg = t[from] == '-'
     let i = if neg { from + 1 } else { from }
     let first = i
     let m: u64 = 0
     while true {
-        let x = r64(i)
-        let n = digit_run(x)
-        if n > 0 { m = m * STEPS[n] + digit_value(x, n) }
-        i += n
-        if n < 8 { break }
+        let x = std.bytes.load_u64_le(t, i)
+        let k = digit_run(x)
+        if k > 0 { m = m * STEPS[k] + digit_value(x, k) }
+        i += k
+        if k < 8 { break }
     }
     let count = i - first
-    if count == 0 || (count > 1 && r8(first) == '0') { return 0 }
-    let c = r8(i)
+    if count == 0 || (count > 1 && t[first] == '0') { return 0 }
+    let c = t[i]
     if c != '.' && c | 0x20 != 'e' && count <= 18 {
         j.add(WHOLE, if neg { 0u64 - m } else { m })
         return i
@@ -340,24 +300,24 @@ pub fn Json.number(mut j: Json, from: u64) -> u64 needs { Sys, std.Unsafe } {
         i += 1
         let s = i
         while true {
-            let x = r64(i)
-            let n = digit_run(x)
-            if n > 0 { m = m * STEPS[n] + digit_value(x, n) }
-            i += n
-            if n < 8 { break }
+            let x = std.bytes.load_u64_le(t, i)
+            let k = digit_run(x)
+            if k > 0 { m = m * STEPS[k] + digit_value(x, k) }
+            i += k
+            if k < 8 { break }
         }
         if i == s { return 0 }
         count += i - s
         exp = 0i64 - (i - s).to_i64()
     }
-    if r8(i) | 0x20 == 'e' {
+    if t[i] | 0x20 == 'e' {
         i += 1
-        let down = r8(i) == '-'
-        if down || r8(i) == '+' { i += 1 }
+        let down = t[i] == '-'
+        if down || t[i] == '+' { i += 1 }
         let s = i
         let e: i64 = 0
-        while r8(i) >= '0' && r8(i) <= '9' {
-            if e < 100_000 { e = e * 10 + (r8(i) - '0').to_i64() }
+        while t[i] >= '0' && t[i] <= '9' {
+            if e < 100_000 { e = e * 10 + (t[i] - '0').to_i64() }
             i += 1
         }
         if i == s { return 0 }
@@ -371,69 +331,59 @@ pub fn Json.number(mut j: Json, from: u64) -> u64 needs { Sys, std.Unsafe } {
         j.add(FLOAT, x.to_bits() | (if neg { 1u64 << 63 } else { 0 }))
         return i
     }
-    let n = i - from
-    if n > j.digits.len() { j.digits.resize(n, 0) }
-    let _ = Sys.get(mut j.digits.slice_mut(0, n), from, n)
-    let x = std.num.parse_f64_bytes(j.digits.view_of()[0..n]) catch { _ => return 0 }
+    let x = std.num.parse_f64_bytes(t[from..i]) catch { _ => return 0 }
     // Infinite: JSON can't write it back.
     if (x.to_bits() >> 52) & 0x7ff == 0x7ff { return 0 }
     j.add(FLOAT, x.to_bits())
     i
 }
 
-/// Bytes `write` needs at most: only a float can come out longer than it went in.
+/// Room `write` needs, for a document of `n` bytes: only a float can come out longer than it went in.
 @overflow(wrap)
-pub fn Json.bound(j: Json, n: u64) -> u64 { n + j.floats * 32 + 64 }
+pub fn Json.bound(j: Json, n: u64) -> u64 { n + j.floats * 32 + 128 }
 
-/// Serializes node `x` at `o` and returns the address after it.
+/// Serializes node `x` at `at` in `out`, which has [[Json.bound]] bytes, and returns the end.
 @overflow(wrap)
-pub fn Json.write(mut j: Json, x: u64, at: u64) -> u64 needs { Sys, std.Unsafe } {
+pub fn Json.write(j: Json, x: u64, mut out: [u8], at: u64) -> u64 {
     let o = at
-    let node = j.nodes + x * 16
-    let a = r64(node)
-    let b = r64(node + 8)
-    let tag = a & 0xff
-    let count = a >> 8
-    if tag <= ESCAPED { return j.write_text(node, o) }
-    if tag == WHOLE { return put_i64(o, b.to_i64()) }
-    if tag == FLOAT {
-        let n: u64 = 0
-        std.json.put_f64(mut j.digits.slice_mut(0, 40), mut n, std.f64.from_bits(b))
-        let _ = Sys.put(o, j.digits.view_of()[0..32], 32)
-        return o + n
-    }
-    if tag == TRUE { w32(o, 0x6575_7274); return o + 4 }
-    if tag == FALSE { w32(o, 0x736c_6166); w8(o + 4, 'e'); return o + 5 }
-    if tag == NULL { w32(o, 0x6c6c_756e); return o + 4 }
+    let node = j.nodes[x]
+    let tag = node.head & 0xff
+    let count = node.head >> 8
+    if tag <= ESCAPED { return j.write_text(node, mut out, o) }
+    if tag == WHOLE { return put_i64(mut out, o, node.load.to_i64()) }
+    if tag == FLOAT { std.json.put_f64(mut out, mut o, std.f64.from_bits(node.load)); return o }
+    if tag == TRUE { return put_text(mut out, o, "true") }
+    if tag == FALSE { return put_text(mut out, o, "false") }
+    if tag == NULL { return put_text(mut out, o, "null") }
     if tag == ARRAY {
-        w8(o, '[')
+        out[o] = '['
         o += 1
-        let kid = j.kids + (b & 0xffff_ffff) * 4
+        let kid = node.load & 0xffff_ffff
         for y in 0..count {
-            if y > 0 { w8(o, ','); o += 1 }
-            o = j.write(r32(kid + y * 4).to_u64(), o)
+            if y > 0 { out[o] = ','; o += 1 }
+            o = j.write(j.kids[kid + y].to_u64(), mut out, o)
         }
-        w8(o, ']')
+        out[o] = ']'
         return o + 1
     }
-    o = j.write_members(x, o)
-    w8(o, '}')
+    o = j.write_members(x, mut out, o)
+    out[o] = '}'
     o + 1
 }
 
 /// Writes the object `x` up to but not including its closing brace.
 @overflow(wrap)
-pub fn Json.write_members(mut j: Json, x: u64, at: u64) -> u64 needs { Sys, std.Unsafe } {
+pub fn Json.write_members(j: Json, x: u64, mut out: [u8], at: u64) -> u64 {
     let o = at
-    w8(o, '{')
+    out[o] = '{'
     o += 1
-    let count = r64(j.nodes + x * 16) >> 8
+    let count = j.nodes[x].head >> 8
     let k = x + 1
     for y in 0..count {
-        if y > 0 { w8(o, ','); o += 1 }
-        o = j.write_text(j.nodes + k * 16, o)
-        w8(o, ':')
-        o = j.write(k + 1, o + 1)
+        if y > 0 { out[o] = ','; o += 1 }
+        o = j.write_text(j.nodes[k], mut out, o)
+        out[o] = ':'
+        o = j.write(k + 1, mut out, o + 1)
         k = j.after(k + 1)
     }
     o
@@ -441,56 +391,87 @@ pub fn Json.write_members(mut j: Json, x: u64, at: u64) -> u64 needs { Sys, std.
 
 /// The node after `x` and everything in it.
 @inline(always) @overflow(wrap)
-pub fn Json.after(j: Json, x: u64) -> u64 needs { std.Unsafe } {
-    let node = j.nodes + x * 16
-    if r64(node) & 0xff >= ARRAY { r64(node + 8) >> 32 } else { x + 1 }
+priv fn Json.after(j: Json, x: u64) -> u64 {
+    let node = j.nodes[x]
+    if node.head & 0xff >= ARRAY { node.load >> 32 } else { x + 1 }
 }
 
 @inline @overflow(wrap)
-pub fn Json.write_text(j: Json, node: u64, at: u64) -> u64 needs { std.Unsafe } {
-    let a = r64(node)
-    let n = a >> 8
-    let s = j.text + r64(node + 8)
+priv fn Json.write_text(j: Json, node: Node, mut out: [u8], at: u64) -> u64 {
+    let n = node.head >> 8
+    let s = node.load
     let o = at
-    w8(o, '"')
+    out[o] = '"'
     o += 1
-    if a & 0xff == PLAIN {
+    if node.head & 0xff == PLAIN {
+        // Whole blocks: both sides have the room.
+        let text = j.text.view_of()
         let i: u64 = 0
-        while i < n { wv(o + i, rv(s + i)); i += 32 }
+        while i < n { std.simd.u8x32.store(std.simd.u8x32.load(text, s + i), mut out, o + i); i += 32 }
         o += n
     } else {
-        for i in 0..n {
-            let c = r8(s + i)
-            if c >= ' ' && c != '"' && c != '\\' { w8(o, c); o += 1; continue }
-            w8(o, '\\')
+        for c in j.text.view_range(s, s + n) {
+            if c >= ' ' && c != '"' && c != '\\' { out[o] = c; o += 1; continue }
+            out[o] = '\\'
             let short: u8 = if c == '"' || c == '\\' { c }
                 else if c == 10 { 'n' } else if c == 9 { 't' } else if c == 13 { 'r' }
                 else if c == 8 { 'b' } else if c == 12 { 'f' } else { 0 }
-            if short != 0 { w8(o + 1, short); o += 2; continue }
-            w8(o + 1, 'u')
-            w8(o + 2, '0')
-            w8(o + 3, '0')
-            w8(o + 4, '0' + (c >> 4))
+            if short != 0 { out[o + 1] = short; o += 2; continue }
+            o = put_text(mut out, o + 1, "u00")
+            out[o] = '0' + (c >> 4)
             let l = c & 15
-            w8(o + 5, if l < 10 { '0' + l } else { 'a' + l - 10 })
-            o += 6
+            out[o + 1] = if l < 10 { '0' + l } else { 'a' + l - 10 }
+            o += 2
         }
     }
-    w8(o, '"')
+    out[o] = '"'
     o + 1
 }
 
 /// The whole number member `key` of object `x`, or 0.
 @overflow(wrap)
-pub fn Json.whole(j: Json, x: u64, key: [u8]) -> u64 needs { std.Unsafe } {
-    let count = r64(j.nodes + x * 16) >> 8
+pub fn Json.whole(j: Json, x: u64, key: [u8]) -> u64 {
     let k = x + 1
-    for _ in 0..count {
-        let node = j.nodes + k * 16
-        if r64(node) >> 8 == key.len() && same(j.text + r64(node + 8), key) && r64(node + 16) & 0xff == WHOLE {
-            return r64(node + 24)
+    for _ in 0..j.nodes[x].head >> 8 {
+        let name = j.nodes[k]
+        let value = j.nodes[k + 1]
+        if value.head & 0xff == WHOLE && std.bytes.eq(j.text.view_range(name.load, name.load + (name.head >> 8)), key) {
+            return value.load
         }
         k = j.after(k + 1)
     }
     0
+}
+
+/// How many nodes the document has. Node 0 is its root.
+@inline(always)
+pub fn Json.size(j: Json) -> u64 { j.nodes.len() }
+
+/// How many entries array `x` has, or `None` if it isn't an array.
+@inline(always)
+pub fn Json.entries(j: Json, x: u64) -> Option<u64> {
+    let head = j.nodes[x].head
+    if head & 0xff == ARRAY { .Some(head >> 8) } else { .None }
+}
+
+/// The node of array `x`'s entry `i`.
+@inline(always) @overflow(wrap)
+pub fn Json.entry(j: Json, x: u64, i: u64) -> u64 { j.kids[(j.nodes[x].load & 0xffff_ffff) + i].to_u64() }
+
+@inline(always)
+pub fn Json.is_object(j: Json, x: u64) -> bool { j.nodes[x].head & 0xff == OBJECT }
+
+/// Puts array `x`'s entries `[from, to)` in the opposite order.
+@inline @overflow(wrap)
+pub fn Json.reverse(mut j: Json, x: u64, from: u64, to: u64) {
+    let at = j.nodes[x].load & 0xffff_ffff
+    let a = at + from
+    let b = at + to
+    while a + 1 < b {
+        b -= 1
+        let t = j.kids[a]
+        j.kids[a] = j.kids[b]
+        j.kids[b] = t
+        a += 1
+    }
 }

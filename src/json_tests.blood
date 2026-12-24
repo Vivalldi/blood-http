@@ -1,53 +1,45 @@
 namespace bh
 
-/// `text` parsed with every array turned by `k` and written back, or "refused".
-priv fn turned(text: str, k: u64) -> str needs { Sys, std.Unsafe } {
-    let n = text.len()
-    let j = Json.new(n + 64)
-    let p = pages(n + 4096)
-    let _ = Sys.put(p, text, n)
-    if !j.parse(p, n, k) { return "refused" }
-    let o = pages(j.bound(n) + 4096)
-    let len = j.write(0, o) - o
-    let out = std.bytes.Bytes.zeroed(len)
-    let _ = Sys.get(mut out.slice_mut(0, len), o, len)
-    out.to_str() catch { std.Malformed { .. } => "not UTF-8" }
+/// `text` parsed and written back, or "refused".
+priv fn back(text: str) -> str {
+    let j = Json.new()
+    if !j.read(text) { return "refused" }
+    written(j, text.len())
 }
 
-test "arrays are reversed, then rotated right" {
-    provide { Sys, std.Unsafe } {
-        assert turned("[1,2,3,4]", 0) == "[4,3,2,1]"
-        assert turned("[1,2,3,4]", 1) == "[1,4,3,2]"
-        assert turned("[1,2,3,4]", 999_999_999) == "[3,2,1,4]"
-        assert turned("{\"a\":[[1,2],{\"b\":[3,4]}]}", 1) == "{\"a\":[[1,2],{\"b\":[3,4]}]}"
-    }
+priv fn written(j: Json, n: u64) -> str {
+    let room = j.bound(n)
+    let out = std.bytes.Bytes.zeroed(room)
+    let end = j.write(0, mut out.slice_mut(0, room), 0)
+    out.to_str_range(0, end) catch { std.Malformed { .. } => "not UTF-8" }
+}
+
+test "part of an array can be put in the opposite order" {
+    let j = Json.new()
+    assert j.read("{\"a\":[1,[2,3],4,5]}")
+    for x in 0..j.size() { if j.entries(x) is .Some(n) { j.reverse(x, 1, n) } }
+    assert written(j, 20) == "{\"a\":[1,5,4,[2,3]]}"
 }
 
 test "strings are decoded and written as UTF-8" {
-    provide { Sys, std.Unsafe } {
-        assert turned("\"\\u0041\\u00fc\\u20ac\\ud83d\\ude80\\/\"", 0) == "\"Aü€🚀/\""
-        assert turned("\"\\u0000\\u001f\\n\\\"\\\\\"", 0) == "\"\\u0000\\u001f\\n\\\"\\\\\""
-        for bad in ["\"\\ud83d\"", "\"\\udc00\"", "\"\\x\"", "\"a", "\"a\nb\"", "\"\\u12g4\""] {
-            assert turned(bad, 0) == "refused"
-        }
+    assert back("\"\\u0041\\u00fc\\u20ac\\ud83d\\ude80\\/\"") == "\"Aü€🚀/\""
+    assert back("\"\\u0000\\u001f\\n\\\"\\\\\"") == "\"\\u0000\\u001f\\n\\\"\\\\\""
+    for bad in ["\"\\ud83d\"", "\"\\udc00\"", "\"\\x\"", "\"a", "\"a\nb\"", "\"\\u12g4\""] {
+        assert back(bad) == "refused"
     }
 }
 
 test "numbers come back as the value and the kind they were" {
-    provide { Sys, std.Unsafe } {
-        for x in ["0", "-1", "12345678", "123456789", "9007199254740991", "-9007199254740991",
-                  "0.1", "-0.5", "3.141592653589793", "2.3458988654191595", "0.09946876975330243"] {
-            assert turned(x, 0) == x
-        }
-        for bad in ["01", "-", "1.", ".5", "1e", "+1", "1e400", "--1", "0x1"] { assert turned(bad, 0) == "refused" }
+    for x in ["0", "-1", "12345678", "123456789", "9007199254740991", "-9007199254740991",
+              "0.1", "-0.5", "3.141592653589793", "2.3458988654191595", "0.09946876975330243"] {
+        assert back(x) == x
     }
+    for bad in ["01", "-", "1.", ".5", "1e", "+1", "1e400", "--1", "0x1"] { assert back(bad) == "refused" }
 }
 
 test "what isn't one whole document is refused" {
-    provide { Sys, std.Unsafe } {
-        for bad in ["", " ", "[1,]", "[1 2]", "{\"a\"}", "{\"a\":1,}", "[1]]", "[", "{", "nul", "tru", "{a:1}", "[1]x"] {
-            assert turned(bad, 0) == "refused"
-        }
-        assert turned(" [ true , false , null , { } , [ ] ] ", 4) == "[{},null,false,true,[]]"
+    for bad in ["", " ", "[1,]", "[1 2]", "{\"a\"}", "{\"a\":1,}", "[1]]", "[", "{", "nul", "tru", "{a:1}", "[1]x"] {
+        assert back(bad) == "refused"
     }
+    assert back(" [ true , false , null , { } , [ ] ] ") == "[true,false,null,{},[]]"
 }

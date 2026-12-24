@@ -1,11 +1,14 @@
-/// blood-http: an HTTP/1.1 engine on raw io_uring.
+/// `bh`: an HTTP/1.1 and TLS 1.3 server on raw io_uring. It runs any `http.App`.
+///
+/// Its TLS is Blood's own, which is EARLY PRE-ALPHA and UNAUDITED.
 Package {
-    name: "bloodhttp"
-    version: "0.1.0"
-    entry: "bh.main"
-    // libc only: raw syscalls, memory mapping, block copies and process control.
+    name: "bh"
+    version: "0.2.0"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Process, .Env, .Random, .Scheduler]
+    // libc only: raw system calls, memory mapping, block copies and process control.
     ffi: Ffi {
         symbols: ["syscall", "mmap", "memcpy", "memmove", "fork", "_exit"]
     }
-    deps: [Dep { name: "tls", source: .Path { path: "vendor/tls" }, caps: [.Fs] }]
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
 }
