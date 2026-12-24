@@ -123,6 +123,7 @@ priv fn parse(mut q: Req, p: u64, n: u64) -> u64 needs { Sys, std.Unsafe } {
     }
     if i == end { return if end - start > MAX_HEAD { 414 } else { MORE } }
     if b != ' ' || i == q.path { return 400 }
+    if i - start > MAX_HEAD { return 414 }
     q.query_end = i
     if q.query == 0 {
         q.query = i

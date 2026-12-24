@@ -188,7 +188,8 @@ pub fn Json.array(mut j: Json, from: u64) -> u64 needs { Sys, std.Unsafe } {
         for x in 0..n { w32(dst + x * 4, r32(src + x * 4)) }
     } else {
         // Reversed, then rotated right by `turn`: entry x lands on (turn + n - 1 - x) mod n.
-        let to = j.turn % n
+        // The narrow division takes half the time.
+        let to = if j.turn < 0x1_0000_0000 { (j.turn.to_u32() % n.to_u32()).to_u64() } else { j.turn % n }
         let x = n
         while x > 0 {
             x -= 1
