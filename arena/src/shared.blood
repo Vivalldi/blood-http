@@ -17,9 +17,9 @@ pub struct State {
 }
 
 @derive(Copy)
-priv struct Item { node: u64, amount: u64 }
+priv struct Item { node: u64, price: i64, quantity: i64 }
 
-/// Reads the dataset. Its values stay values: each request serializes what it returns.
+/// Reads the dataset. Its values stay values: each request computes and serializes what it returns.
 pub fn State.load() -> State needs { std.sys.Fs } {
     let text = std.sys.Fs.read("/data/dataset.json") catch { _ => [] }
     let s = State { data: bh.Json.new(), items: [], bound: 0, doc: bh.Json.new(), out: std.bytes.Bytes.new() }
@@ -28,7 +28,7 @@ pub fn State.load() -> State needs { std.sys.Fs } {
     for i in 0..count {
         let x = s.data.entry(0, i)
         if !s.data.is_object(x) { return s }
-        s.items.push(Item { node: x, amount: s.data.whole(x, "price") * s.data.whole(x, "quantity") })
+        s.items.push(Item { node: x, price: s.data.whole(x, "price").to_i64(), quantity: s.data.whole(x, "quantity").to_i64() })
     }
     s.bound = s.data.bound(text.len()) + count * 32 + 128
     s
@@ -51,7 +51,7 @@ priv fn write_items(data: bh.Json, items: Vec<Item>, count: u64, m: i64, mut out
         let item = items[i]
         o = data.write_members(item.node, mut out, o)
         o = bh.put_text(mut out, o, ",\"total\":")
-        o = bh.put_i64(mut out, o, item.amount.to_i64() * m)
+        o = bh.put_i64(mut out, o, item.price * item.quantity * m)
         out[o] = '}'
         o += 1
     }
