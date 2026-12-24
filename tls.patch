@@ -1,0 +1,57 @@
+diff -ruN a/handshake/server_wire.blood b/handshake/server_wire.blood
+--- a/handshake/server_wire.blood	2026-12-24 21:31:29.259384355 +0000
++++ b/handshake/server_wire.blood	2026-12-24 21:31:29.261547117 +0000
+@@ -48,9 +48,9 @@
+         if kind == 0 {
+             if host is Option.Some { fail RuleBroken { rule: Rule.IllegalParameter } }
+             let raw: [u8] = src[name.at..name.end]
+-            if raw.len > 253 || raw[raw.len - 1] == '.' || x509_host_labels(raw, 0) == 0 {
+-                fail RuleBroken { rule: Rule.IllegalParameter }
+-            }
++            // blood-http: some clients put an IP address here (wrk does), which RFC 6066 forbids.
++            // It names no identity, so it counts as no name at all instead of ending the handshake.
++            if raw.len > 253 || raw[raw.len - 1] == '.' || x509_host_labels(raw, 0) == 0 { continue }
+             host = Option.Some(name)
+         } else {
+             fail RuleBroken { rule: Rule.IllegalParameter }
+diff -ruN a/package.blood b/package.blood
+--- a/package.blood	2026-12-24 21:31:29.259507623 +0000
++++ b/package.blood	2026-12-24 21:31:29.266669619 +0000
+@@ -1,17 +1,8 @@
+-/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+-/// APIs will change.
+-///
+-/// `tls`: TLS 1.3 (RFC 8446) and X.509 path validation (RFC 5280), sans-I/O, over `std` alone.
+-/// All record ciphers are Blood. Declares `caps: [.Fs]` solely because `TrustStore.system()`
+-/// requests `std.sys.TlsRoots` (which currently widens from `.Fs`); no non-test function requests
+-/// `std.sys.Fs` or any other host service, and only tests request broader host access.
++/// Blood's own `tls` package from the v0.0.22 tag, commit 0d07ddcf89721ce27cff19f8a346029fc0f28937,
++/// without its tests. Two changes, each marked `blood-http:` where it is made; see
++/// tls.patch. EARLY PRE-ALPHA and UNAUDITED upstream.
+ Package {
+     name: "tls"
++    version: "0.1.0"
+     caps: [.Fs]
+-    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+-    test_deps: [Dep { name: "verify" }]
+-    batches: [
+-        Batch { name: "tls", include: ["pkg/tls/*.blood"], exclude: ["pkg/tls/*_tests.blood"] }
+-        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/tls/*_tests.blood"] }
+-    ]
+ }
+diff -ruN a/server_config.blood b/server_config.blood
+--- a/server_config.blood	2026-12-24 21:31:29.259566086 +0000
++++ b/server_config.blood	2026-12-24 21:31:29.261330533 +0000
+@@ -413,7 +413,11 @@
+     }
+ 
+     let child = cfg_cert(chain[0].view_of(), 0)?
+-    if x509_leaf_policy(child) is .Some(fault) { fail ServerConfigError.BadChain { fault, depth: 0 } }
++    // blood-http: a self-signed certificate that says cA is still the operator's to serve. Whether
++    // it is acceptable is for the client to judge.
++    if x509_leaf_policy(child) is .Some(fault) {
++        if !(fault is .CaAsLeaf) { fail ServerConfigError.BadChain { fault, depth: 0 } }
++    }
+     let key = child.key
+     let counted: u8 = 0
+     for i in 1..chain.len() {

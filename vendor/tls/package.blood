@@ -1,8 +1,0 @@
-/// Blood's own `tls` package from the v0.0.22 tag, commit 0d07ddcf89721ce27cff19f8a346029fc0f28937,
-/// without its tests. Two changes, each marked `blood-http:` where it is made; see the
-/// repository's README. EARLY PRE-ALPHA and UNAUDITED upstream.
-Package {
-    name: "tls"
-    version: "0.1.0"
-    caps: [.Fs]
-}
