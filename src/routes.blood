@@ -57,7 +57,7 @@ pub fn Worker.answer_body(mut w: Worker, head: u64, head_len: u64, body: u64, en
         let _ = Sys.mov(o + size, body, n)
     }
     copy_head(o, head, head_len)
-    let _ = w.end_head(put_u64(o + head_len, n))
+    let _ = w.end_head(put_exact(o + head_len, n))
     w.out_end = o + size + n
 }
 

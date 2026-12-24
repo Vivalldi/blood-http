@@ -42,9 +42,37 @@ priv fn digits(x: u64) -> u64 {
     n
 }
 
-/// Writes `x` in decimal at `a` and returns the address after it.
+/// The eight decimal digits of `x`, below 10^8, one per byte with the first digit lowest.
+@inline(always) @overflow(wrap)
+priv fn eight(x: u64) -> u64 {
+    let hi = x / 10_000
+    let y = hi | ((x - hi * 10_000) << 32)
+    let h = ((y * 10_486) >> 20) & 0x7f_0000_007f
+    y = h | ((y - h * 100) << 16)
+    let t = ((y * 103) >> 10) & 0x000f_000f_000f_000f
+    t | ((y - t * 10) << 8)
+}
+
+/// Writes `x` in decimal at `a` and returns the address after it. May write zeroes or digits up to
+/// eight bytes past that.
 @inline @overflow(wrap)
 priv fn put_u64(a: u64, x: u64) -> u64 needs { std.Unsafe } {
+    if x < 100_000_000 {
+        let d = eight(x)
+        // Leading zeros go, but the last digit stays.
+        let skip = (d | (1u64 << 56)).trailing_zeros() & 56
+        w64(a, (d | 0x3030_3030_3030_3030) >> skip)
+        return a + 8 - (skip >> 3)
+    }
+    let hi = x / 100_000_000
+    let at = put_u64(a, hi)
+    w64(at, eight(x - hi * 100_000_000) | 0x3030_3030_3030_3030)
+    at + 8
+}
+
+/// The same, writing nothing past the last digit.
+@inline @overflow(wrap)
+priv fn put_exact(a: u64, x: u64) -> u64 needs { std.Unsafe } {
     let end = a + digits(x)
     let q = end
     let v = x

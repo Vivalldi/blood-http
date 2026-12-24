@@ -48,9 +48,9 @@ priv fn srv_read_server_name(src: [u8], body: HsReader) -> Option<HsReader> fail
         if kind == 0 {
             if host is Option.Some { fail RuleBroken { rule: Rule.IllegalParameter } }
             let raw: [u8] = src[name.at..name.end]
-            if raw.len > 253 || raw[raw.len - 1] == '.' || x509_host_labels(raw, 0) == 0 {
-                fail RuleBroken { rule: Rule.IllegalParameter }
-            }
+            // blood-http: some clients put an IP address here (wrk does), which RFC 6066 forbids.
+            // It names no identity, so it counts as no name at all instead of ending the handshake.
+            if raw.len > 253 || raw[raw.len - 1] == '.' || x509_host_labels(raw, 0) == 0 { continue }
             host = Option.Some(name)
         } else {
             fail RuleBroken { rule: Rule.IllegalParameter }
