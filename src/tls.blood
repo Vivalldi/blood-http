@@ -1,0 +1,9 @@
+/// TLS 1.3 for the :8081 listener.
+namespace bh
+
+pub struct TlsHost { priv on: bool = false }
+pub fn TlsHost.open(mut t: TlsHost, slot: u64) {}
+pub fn TlsHost.close(mut t: TlsHost, slot: u64) {}
+pub fn Worker.seal_out(mut w: Worker, slot: u64) {}
+pub fn Worker.tls_input(mut w: Worker, slot: u64, p: u64, n: u64) {}
+pub fn Worker.tls_resume(mut w: Worker, slot: u64) {}

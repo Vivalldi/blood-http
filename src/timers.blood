@@ -1,0 +1,85 @@
+/// Deadlines for `/delay`: a binary heap in raw memory, and one wait in the ring for the first.
+///
+/// New delays collect in `pending` while a round's requests run. Their clock starts when the round
+/// ends, which is after every one of those handlers had its request, so none ends early.
+namespace bh
+
+priv const TIMER: u64 = 24
+
+pub struct Timers {
+    /// Entries of (deadline, connection, milliseconds).
+    priv heap: u64
+    priv count: u64 = 0
+    /// Entries of (nanoseconds, connection, milliseconds).
+    priv pending: u64
+    priv pending_n: u64 = 0
+}
+
+/// A connection has at most one timer and stays open until it ends, so `slots` bounds both lists.
+pub fn Timers.new(slots: u64) -> Timers needs { Sys } {
+    Timers { heap: pages(slots * TIMER), pending: pages(slots * TIMER) }
+}
+
+@inline @overflow(wrap)
+pub fn Timers.add(mut t: Timers, id: u64, ms: u64, ns: u64) needs { std.Unsafe } {
+    let e = t.pending + t.pending_n * TIMER
+    w64(e, ns)
+    w64(e + 8, id)
+    w64(e + 16, ms)
+    t.pending_n += 1
+}
+
+@inline(always)
+pub fn Timers.next(t: Timers) -> u64 needs { std.Unsafe } {
+    if t.count == 0 { std.u64.MAX } else { r64(t.heap) }
+}
+
+@overflow(wrap)
+pub fn Timers.start_pending(mut t: Timers, now: u64) needs { std.Unsafe } {
+    for x in 0..t.pending_n {
+        let e = t.pending + x * TIMER
+        let at = now + r64(e)
+        let i = t.count
+        t.count += 1
+        while i > 0 {
+            let up = (i - 1) >> 1
+            let u = t.heap + up * TIMER
+            if r64(u) <= at { break }
+            Timers.put(t.heap + i * TIMER, u)
+            i = up
+        }
+        let d = t.heap + i * TIMER
+        w64(d, at)
+        w64(d + 8, r64(e + 8))
+        w64(d + 16, r64(e + 16))
+    }
+    t.pending_n = 0
+}
+
+@inline(always)
+pub fn Timers.put(to: u64, from: u64) needs { std.Unsafe } {
+    w64(to, r64(from))
+    w64(to + 8, r64(from + 8))
+    w64(to + 16, r64(from + 16))
+}
+
+@overflow(wrap)
+pub fn Timers.pop(mut t: Timers) -> (u64, u64) needs { std.Unsafe } {
+    let id = r64(t.heap + 8)
+    let ms = r64(t.heap + 16)
+    t.count -= 1
+    let last = t.heap + t.count * TIMER
+    let key = r64(last)
+    let i: u64 = 0
+    while true {
+        let kid = i * 2 + 1
+        if kid >= t.count { break }
+        if kid + 1 < t.count && r64(t.heap + (kid + 1) * TIMER) < r64(t.heap + kid * TIMER) { kid += 1 }
+        let k = t.heap + kid * TIMER
+        if r64(k) >= key { break }
+        Timers.put(t.heap + i * TIMER, k)
+        i = kid
+    }
+    Timers.put(t.heap + i * TIMER, last)
+    (id, ms)
+}

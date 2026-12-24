@@ -1,0 +1,222 @@
+/// The endpoints.
+namespace bh
+
+priv const TEXT_HEAD: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "
+priv const JSON_HEAD: str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+priv const BYTES_HEAD: str = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "
+priv const HEAD_ROOM: u64 = 160
+
+/// Puts the response heads where a few wide loads copy them.
+priv fn write_heads(at: u64) needs { Sys } {
+    let _ = Sys.put(at, TEXT_HEAD, TEXT_HEAD.len())
+    let _ = Sys.put(at + 128, JSON_HEAD, JSON_HEAD.len())
+    let _ = Sys.put(at + 256, BYTES_HEAD, BYTES_HEAD.len())
+}
+
+@inline(always) @overflow(wrap)
+priv fn copy96(to: u64, from: u64) needs { std.Unsafe } {
+    wv(to, rv(from))
+    wv(to + 32, rv(from + 32))
+    wv(to + 64, rv(from + 64))
+}
+
+/// Ends a head after its Content-Length digits.
+@inline @overflow(wrap)
+pub fn Worker.end_head(w: Worker, at: u64) -> u64 needs { Sys, std.Unsafe } {
+    if w.req.close {
+        let _ = Sys.put(at, "\r\nConnection: close\r\n\r\n", 23)
+        return at + 23
+    }
+    w32(at, 0x0a0d_0a0d)
+    at + 4
+}
+
+/// 200 with a whole number as text.
+@inline @overflow(wrap)
+pub fn Worker.answer_number(mut w: Worker, x: i64) needs { Sys, std.Unsafe } {
+    let o = w.room(HEAD_ROOM)
+    copy96(o, w.heads)
+    let mag = if x < 0 { 0u64 - x.to_u64() } else { x.to_u64() }
+    o = put_u64(o + TEXT_HEAD.len(), digits(mag) + (if x < 0 { 1u64 } else { 0 }))
+    o = w.end_head(o)
+    w.out_end = put_i64(o, x)
+}
+
+/// Puts a 200 head in front of the body a handler has already written at `[body, end)`.
+@inline @overflow(wrap)
+pub fn Worker.answer_body(mut w: Worker, head: u64, head_len: u64, body: u64, end: u64) needs { Sys, std.Unsafe } {
+    let n = end - body
+    let extra: u64 = if w.req.close { 23 } else { 4 }
+    let size = head_len + digits(n) + extra
+    let o = w.out_end
+    if o == w.out && w.out_buf != 0 {
+        // Nothing before it: start the output right where this head starts.
+        o = body - size
+        w.out = o
+    } else {
+        let _ = Sys.mov(o + size, body, n)
+    }
+    copy_head(o, head, head_len)
+    let _ = w.end_head(put_u64(o + head_len, n))
+    w.out_end = o + size + n
+}
+
+/// Exact-length copy: the body already sits right behind the head.
+@inline @overflow(wrap)
+priv fn copy_head(to: u64, from: u64, n: u64) needs { std.Unsafe } {
+    wv(to, rv(from))
+    let i: u64 = 32
+    while i + 8 <= n { w64(to + i, r64(from + i)); i += 8 }
+    while i < n { w8(to + i, r8(from + i)); i += 1 }
+}
+
+@overflow(wrap)
+pub fn Worker.refuse(mut w: Worker, status: u64) needs { Sys, std.Unsafe } {
+    let reason: str = match status {
+        400 => "Bad Request"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        413 => "Content Too Large"
+        414 => "URI Too Long"
+        431 => "Request Header Fields Too Large"
+        501 => "Not Implemented"
+        505 => "HTTP Version Not Supported"
+        _ => "Error"
+    }
+    let o = w.room(HEAD_ROOM)
+    let _ = Sys.put(o, "HTTP/1.1 ", 9)
+    o = put_u64(o + 9, status)
+    w8(o, ' ')
+    let _ = Sys.put(o + 1, reason, reason.len())
+    o += 1 + reason.len()
+    let _ = Sys.put(o, "\r\nContent-Length: 0", 19)
+    w.out_end = w.end_head(o + 19)
+}
+
+@overflow(wrap)
+pub fn Worker.route(mut w: Worker, slot: u64) needs { Sys, std.Unsafe } {
+    let p = w.req.path
+    let n = w.req.path_len
+    let method = w.req.method
+    if n == 11 && same(p, "/baseline11") {
+        if method > 2 { w.refuse(405); return }
+        let sum = query_sum(w.req)
+        if w.req.body_len > 0 {
+            let a = w.req.body
+            let b = a + w.req.body_len
+            while a < b && r8(a) <= ' ' { a += 1 }
+            while b > a && r8(b - 1) <= ' ' { b -= 1 }
+            match number(a, b) {
+                .Some(x) => { sum += x }
+                .None => { w.refuse(400); return }
+            }
+        }
+        w.answer_number(sum)
+        return
+    }
+    if n > 7 && same(p, "/delay/") {
+        if method != 1 { w.refuse(405); return }
+        match number(p + 7, p + n) {
+            .Some(ms) if ms >= 0 && ms <= 86_400_000 => {
+                if ms == 0 { w.answer_number(0); return }
+                let c = w.conn(slot)
+                w32(c + C_FLAGS, r32(c + C_FLAGS) | WAITING)
+                w.timers.add(slot | (r16(c + C_GEN).to_u64() << 32), ms.to_u64(), ms.to_u64() * 1_000_000)
+            }
+            _ => w.refuse(400)
+        }
+        return
+    }
+    if n == 5 && same(p, "/json") {
+        if method != 2 { w.refuse(405); return }
+        w.reorder()
+        return
+    }
+    if n == 5 && same(p, "/echo") {
+        if method != 2 { w.refuse(405); return }
+        let len = w.req.body_len
+        let o = w.room(HEAD_ROOM + len)
+        copy96(o, w.heads + 256)
+        o = w.end_head(put_u64(o + BYTES_HEAD.len(), len))
+        let _ = Sys.cpy(o, w.req.body, len)
+        w.out_end = o + len
+        return
+    }
+    if n > 6 && same(p, "/json/") {
+        if method != 1 { w.refuse(405); return }
+        match number(p + 6, p + n) {
+            .Some(count) if count >= 0 => w.items(count.to_u64())
+            _ => w.refuse(400)
+        }
+        return
+    }
+    w.refuse(404)
+}
+
+/// POST /json: every array of the document reversed, then rotated right by `k`.
+@overflow(wrap)
+pub fn Worker.reorder(mut w: Worker) needs { Sys, std.Unsafe } {
+    let k: i64 = match query_one(w.req, 'k') {
+        .Some(x) if x >= 0 => x
+        _ => { w.refuse(400); return }
+    }
+    if !w.json.parse(w.req.body, w.req.body_len, k.to_u64()) { w.refuse(400); return }
+    let at = w.room(w.json.bound(w.req.body_len) + HEAD_ROOM * 2) + HEAD_ROOM
+    let end = w.json.write(0, at)
+    w.answer_body(w.heads + 128, JSON_HEAD.len(), at, end)
+}
+
+/// The dataset: its document, and where each item's object is in it.
+pub struct Dataset {
+    priv json: Json
+    priv items: Vec<Item>
+    /// Bytes that hold any response.
+    priv bound: u64 = 0
+}
+
+@derive(Copy)
+priv struct Item { node: u64, amount: u64 }
+
+/// Reads a JSON array of items. Values stay values: each request serializes what it returns.
+@overflow(wrap)
+pub fn Dataset.load(text: [u8]) -> Dataset needs { Sys, std.Unsafe } {
+    let n = text.len()
+    let d = Dataset { json: Json.new(n + 64), items: [] }
+    if n == 0 { return d }
+    let src = pages(n + 4096)
+    let _ = Sys.put(src, text, n)
+    if !d.json.parse(src, n, std.u64.MAX) || r64(d.json.nodes) & 0xff != ARRAY { return d }
+    let count = r64(d.json.nodes) >> 8
+    let kids = d.json.kids + (r64(d.json.nodes + 8) & 0xffff_ffff) * 4
+    for i in 0..count {
+        let x = r32(kids + i * 4).to_u64()
+        if r64(d.json.nodes + x * 16) & 0xff != OBJECT { return d }
+        d.items.push(Item { node: x, amount: d.json.whole(x, "price") * d.json.whole(x, "quantity") })
+    }
+    d.bound = d.json.bound(n) + count * 32 + 64
+    d
+}
+
+/// GET /json/{count}?m=M: the first `count` items, each with `total = price * quantity * M`.
+@overflow(wrap)
+pub fn Worker.items(mut w: Worker, wanted: u64) needs { Sys, std.Unsafe } {
+    let m: i64 = match query_one(w.req, 'm') { .Some(x) => x, .None => 1 }
+    let count = std.num.min(wanted, w.data.items.len())
+    let at = w.room(w.data.bound + HEAD_ROOM * 2) + HEAD_ROOM
+    let o = at
+    let _ = Sys.put(o, "{\"items\":[", 10)
+    o += 10
+    for i in 0..count {
+        if i > 0 { w8(o, ','); o += 1 }
+        let item = w.data.items[i]
+        o = w.data.json.write_members(item.node, o)
+        let _ = Sys.put(o, ",\"total\":", 9)
+        o = put_i64(o + 9, item.amount.to_i64() * m)
+        w8(o, '}')
+        o += 1
+    }
+    let _ = Sys.put(o, "],\"count\":", 10)
+    o = put_u64(o + 10, count)
+    w8(o, '}')
+    w.answer_body(w.heads + 128, JSON_HEAD.len(), at, o + 1)
+}

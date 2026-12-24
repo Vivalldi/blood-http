@@ -1,0 +1,101 @@
+/// Starts one worker process per CPU this process may run on, each pinned to its own.
+namespace bh
+
+/// Room for a million connections, however few workers share them.
+priv const FLEET: u64 = 1_572_864
+
+/// A listening socket of the worker's own; the kernel spreads connections over all of them.
+@overflow(wrap)
+priv fn listen(port: u64, scratch: u64) -> u64 needs { Sys, std.Unsafe } {
+    let fd = Sys.sc(41, 2, 1, 0, 0, 0, 0)
+    if fd < 0 { return 0 }
+    let f = fd.to_u64()
+    w32(scratch, 1)
+    // SO_REUSEADDR, SO_REUSEPORT, and TCP_NODELAY for the sockets it accepts to inherit.
+    let _ = Sys.sc(54, f, 1, 2, scratch, 4, 0)
+    let _ = Sys.sc(54, f, 1, 15, scratch, 4, 0)
+    let _ = Sys.sc(54, f, 6, 1, scratch, 4, 0)
+    // sockaddr_in: AF_INET, the port in network order, 0.0.0.0.
+    w64(scratch + 8, 2 | ((port >> 8) << 16) | ((port & 0xff) << 24))
+    w64(scratch + 16, 0)
+    if Sys.sc(49, f, scratch + 8, 16, 0, 0, 0) < 0 { return 0 }
+    if Sys.sc(50, f, 65_535, 0, 0, 0, 0) < 0 { return 0 }
+    f
+}
+
+/// Raises the descriptor limit as far as it goes and returns it.
+@overflow(wrap)
+priv fn raise_files(scratch: u64) -> u64 needs { Sys, std.Unsafe } {
+    if Sys.sc(302, 0, 7, 0, scratch, 0, 0) < 0 { return 1024 }
+    let hard = r64(scratch + 8)
+    w64(scratch, hard)
+    let _ = Sys.sc(302, 0, 7, scratch, 0, 0, 0)
+    hard
+}
+
+@overflow(wrap)
+priv fn work(cpu: u64, slots: u64, data: [u8]) needs { Sys, std.Unsafe } {
+    let scratch = pages(4096)
+    // Leave with the parent, whatever ends it.
+    let _ = Sys.sc(157, 1, 9, 0, 0, 0, 0)
+    w64(scratch + (cpu >> 6) * 8, 1u64 << (cpu & 63))
+    let _ = Sys.sc(203, 0, 1024, scratch, 0, 0, 0)
+    let area = pages(4096)
+    let listener = listen(8080, area)
+    if listener == 0 { Sys.exit(3) }
+    let ring = match Ring.open(slots) {
+        .Some(r) => r
+        .None => { Sys.exit(4); return }
+    }
+    let heads = pages(4096)
+    write_heads(heads)
+    let w = Worker {
+        ring
+        slots
+        conns: pages(slots * C_BYTES)
+        listener
+        tls_listener: 0
+        free: pages(4096)
+        small: pages(SMALL_BYTES + 4096)
+        small_prev: pages(SMALL_BYTES + 4096)
+        again: pages(slots * 8)
+        req: Req {}
+        timers: Timers.new(slots)
+        json: Json.new(MAX_BODY + 64)
+        data: Dataset.load(data)
+        heads
+        tls: TlsHost {}
+    }
+    w.run()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Sys, std.Unsafe } {
+        let data = std.sys.Fs.read("/data/dataset.json") catch { _ => [] }
+        let scratch = pages(4096)
+        let files = raise_files(scratch)
+        // SIGINT, SIGTERM and SIGCHLD are taken by the wait below, not by handlers.
+        let signals = (1u64 << 1) | (1u64 << 14) | (1u64 << 16)
+        w64(scratch, signals)
+        let _ = Sys.sc(14, 0, scratch, 0, 8, 0, 0)
+        for i in 0..128 { w64(scratch + 1024 + i * 8, 0) }
+        let mask_bytes = Sys.sc(204, 0, 1024, scratch + 1024, 0, 0, 0)
+        let cpus: Vec<u64> = []
+        if mask_bytes > 0 {
+            for cpu in 0..mask_bytes.to_u64() * 8 {
+                if r64(scratch + 1024 + (cpu >> 6) * 8) >> (cpu & 63) & 1 != 0 { cpus.push(cpu) }
+            }
+        }
+        if cpus.is_empty() { cpus.push(0) }
+        // The hash spreads connections unevenly: leave each worker slack, down to a small limit.
+        let slots = std.num.min(std.num.max(FLEET / cpus.len(), 24_576), std.num.min(files, 1_048_576))
+        for i in 0..cpus.len() {
+            let pid = Sys.fork()
+            if pid == 0 { work(cpus[i], slots, data); Sys.exit(1) }
+            if pid < 0 { std.sys.Stdio.eprintln("blood-http: fork failed"); return 1 }
+        }
+        let signal = Sys.sc(128, scratch, 0, 0, 8, 0, 0)
+        if signal == 17 { std.sys.Stdio.eprintln("blood-http: a worker ended"); return 1 }
+        0
+    }
+}

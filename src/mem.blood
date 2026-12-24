@@ -1,0 +1,66 @@
+/// Raw memory: the kernel shares rings and buffers with a worker by address, so the engine keeps
+/// its hot state in plain mapped memory and reads it through these helpers.
+namespace bh
+
+/// The libc surface of the whole engine.
+extern service Sys {
+    fn sc(nr: i64, ...a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 = "syscall"
+    fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap"
+    fn cpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy"
+    fn mov(dst: u64, src: u64, n: u64) -> u64 = "memmove"
+    fn put(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy"
+    fn get(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    fn fork() -> i32 = "fork"
+    fn exit(code: i32) = "_exit"
+}
+
+@inline(always) priv fn r8(a: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(a).read() }
+@inline(always) priv fn r16(a: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(a).read() }
+@inline(always) priv fn r32(a: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(a).read() }
+@inline(always) priv fn r64(a: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(a).read() }
+@inline(always) priv fn rv(a: u64) -> simd<u8, 32> needs { std.Unsafe } { std.ffi.Ptr.from_raw<simd<u8, 32>>(a).read() }
+@inline(always) priv fn w8(a: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(a).write(v) }
+@inline(always) priv fn w16(a: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(a).write(v) }
+@inline(always) priv fn w32(a: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(a).write(v) }
+@inline(always) priv fn w64(a: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(a).write(v) }
+@inline(always) priv fn wv(a: u64, v: simd<u8, 32>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<simd<u8, 32>>(a).write(v) }
+
+/// Zeroed private pages; the kernel backs a page on its first touch. 0 on failure.
+priv fn pages(bytes: u64) -> u64 needs { Sys } {
+    let a = Sys.mmap(0, bytes, 3, 0x4022, -1, 0)
+    if a == std.u64.MAX { 0 } else { a }
+}
+
+/// Decimal digits of `x`.
+@inline
+priv fn digits(x: u64) -> u64 {
+    if x < 10 { return 1 }
+    if x < 100 { return 2 }
+    let n: u64 = 2
+    let y = x / 100
+    while y > 0 { n += 1; y /= 10 }
+    n
+}
+
+/// Writes `x` in decimal at `a` and returns the address after it.
+@inline @overflow(wrap)
+priv fn put_u64(a: u64, x: u64) -> u64 needs { std.Unsafe } {
+    let end = a + digits(x)
+    let q = end
+    let v = x
+    while v >= 10 {
+        let d = v / 10
+        q -= 1
+        w8(q, (v - d * 10 + 48).to_u8())
+        v = d
+    }
+    w8(q - 1, (v + 48).to_u8())
+    end
+}
+
+@inline @overflow(wrap)
+priv fn put_i64(a: u64, x: i64) -> u64 needs { std.Unsafe } {
+    if x >= 0 { return put_u64(a, x.to_u64()) }
+    w8(a, '-')
+    put_u64(a + 1, 0u64 - x.to_u64())
+}

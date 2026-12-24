@@ -1,0 +1,11 @@
+/// blood-http: an HTTP/1.1 engine on raw io_uring.
+Package {
+    name: "bloodhttp"
+    version: "0.1.0"
+    entry: "bh.main"
+    toolchain: "0.0.22"
+    // libc only: raw syscalls, memory mapping, block copies and process control.
+    ffi: Ffi {
+        symbols: ["syscall", "mmap", "memcpy", "memmove", "fork", "_exit"]
+    }
+}

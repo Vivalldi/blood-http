@@ -1,0 +1,168 @@
+/// One worker's io_uring: submission, completion and the provided-buffer ring.
+/// With DEFER_TASKRUN the kernel touches the shared rings only inside `enter`, on this thread, so
+/// plain loads and stores are enough.
+namespace bh
+
+priv const RECV_BUFS: u64 = 1024
+priv const RECV_BYTES: u64 = 2048
+priv const SQ_ENTRIES: u64 = 4096
+priv const CQ_ENTRIES: u64 = 16384
+
+priv const OP_ACCEPT: u64 = 13
+priv const OP_CANCEL: u64 = 14
+priv const OP_CLOSE: u64 = 19
+priv const OP_SEND: u64 = 26
+priv const OP_RECV: u64 = 27
+
+priv const FIXED: u64 = 1
+priv const PICK_BUF: u64 = 0x20
+priv const QUIET: u64 = 0x40
+
+/// MSG_NOSIGNAL | MSG_WAITALL, and the same with MSG_DONTWAIT.
+priv const SEND_ALL: u64 = 0x4100
+priv const SEND_NOW: u64 = 0x4140
+
+pub struct Ring {
+    priv fd: u64 = 0
+    priv enter_flags: u64 = 0
+    priv sq_head: u64 = 0
+    priv sq_tail: u64 = 0
+    priv sq_mask: u64 = 0
+    priv sqes: u64 = 0
+    priv tail: u32 = 0
+    priv cq_head: u64 = 0
+    priv cq_tail: u64 = 0
+    priv cq_mask: u64 = 0
+    priv cqes: u64 = 0
+    priv bufs: u64 = 0
+    priv buf_ring: u64 = 0
+    priv buf_tail: u64 = 0
+    priv args: u64 = 0
+}
+
+/// Opens the ring, a sparse direct-descriptor table of `files` slots and the receive buffers.
+@overflow(wrap)
+pub fn Ring.open(files: u64) -> Option<Ring> needs { Sys, std.Unsafe } {
+    let page = pages(8192)
+    // CQSIZE | SUBMIT_ALL | COOP_TASKRUN | SINGLE_ISSUER | DEFER_TASKRUN | NO_SQARRAY
+    let flags: u32 = 0x13188
+    w32(page + 4, CQ_ENTRIES.to_u32())
+    w32(page + 8, flags)
+    let fd = Sys.sc(425, SQ_ENTRIES, page, 0, 0, 0, 0)
+    if fd < 0 {
+        // Linux before 6.6 has no NO_SQARRAY.
+        flags = 0x3188
+        for i in 0..15 { w64(page + i * 8, 0) }
+        w32(page + 4, CQ_ENTRIES.to_u32())
+        w32(page + 8, flags)
+        fd = Sys.sc(425, SQ_ENTRIES, page, 0, 0, 0, 0)
+        if fd < 0 { return .None }
+    }
+    let sq_n = r32(page).to_u64()
+    let cq_n = r32(page + 4).to_u64()
+    let sq_bytes = r32(page + 64).to_u64() + sq_n * 4
+    let cq_bytes = r32(page + 100).to_u64() + cq_n * 16
+    let bytes = if sq_bytes > cq_bytes { sq_bytes } else { cq_bytes }
+    // MAP_SHARED | MAP_POPULATE
+    let base = Sys.mmap(0, bytes, 3, 0x8001, fd.to_i32(), 0)
+    let sqes = Sys.mmap(0, sq_n * 64, 3, 0x8001, fd.to_i32(), 0x1000_0000)
+    if base == std.u64.MAX || sqes == std.u64.MAX { return .None }
+    if flags & 0x10000 == 0 {
+        let array = base + r32(page + 64).to_u64()
+        for i in 0..sq_n { w32(array + i * 4, i.to_u32()) }
+    }
+    let r = Ring {
+        fd: fd.to_u64()
+        sq_head: base + r32(page + 40).to_u64()
+        sq_tail: base + r32(page + 44).to_u64()
+        sq_mask: sq_n - 1
+        sqes
+        cq_head: base + r32(page + 80).to_u64()
+        cq_tail: base + r32(page + 84).to_u64()
+        cq_mask: cq_n - 1
+        cqes: base + r32(page + 100).to_u64()
+        args: page + 4096
+    }
+    let reg = page + 4096 + 256
+    // FILES2, sparse.
+    w64(reg, files | (1 << 32))
+    if Sys.sc(427, r.fd, 13, reg, 32, 0, 0) < 0 { return .None }
+    // PBUF_RING, group 0. Some Ubuntu 6.8 kernels want a nonzero reserved word (LP 2162843).
+    r.buf_ring = pages(RECV_BUFS * 16)
+    // One spare page: the parser may load a word past the end of the last buffer.
+    r.bufs = pages(RECV_BUFS * RECV_BYTES + 4096)
+    if r.buf_ring == 0 || r.bufs == 0 { return .None }
+    for i in 0..8 { w64(reg + i * 8, 0) }
+    w64(reg, r.buf_ring)
+    w32(reg + 8, RECV_BUFS.to_u32())
+    if Sys.sc(427, r.fd, 22, reg, 1, 0, 0) < 0 {
+        w64(reg + 32, 1)
+        if Sys.sc(427, r.fd, 22, reg, 1, 0, 0) < 0 { return .None }
+    }
+    for i in 0..RECV_BUFS { r.give_buf(i) }
+    r.publish_bufs()
+    // RING_FDS: enter by registered index, which skips a descriptor lookup.
+    w64(reg, 0xffff_ffff)
+    w64(reg + 8, r.fd)
+    if Sys.sc(427, r.fd, 20, reg, 1, 0, 0) == 1 {
+        r.fd = r32(reg).to_u64()
+        r.enter_flags = 16
+    }
+    .Some(r)
+}
+
+/// Returns receive buffer `id` to the kernel at the next `publish_bufs`.
+@inline(always) @overflow(wrap)
+pub fn Ring.give_buf(mut r: Ring, id: u64) needs { std.Unsafe } {
+    let e = r.buf_ring + (r.buf_tail & (RECV_BUFS - 1)) * 16
+    w64(e, r.bufs + id * RECV_BYTES)
+    w32(e + 8, RECV_BYTES.to_u32())
+    w16(e + 12, id.to_u16())
+    r.buf_tail += 1
+}
+
+@inline(always)
+pub fn Ring.publish_bufs(r: Ring) needs { std.Unsafe } { w16(r.buf_ring + 14, r.buf_tail.to_u16()) }
+
+/// Queues one entry, submitting first if the queue is full.
+@inline @overflow(wrap)
+pub fn Ring.push(mut r: Ring, head: u64, fd: u64, off: u64, addr: u64, len: u64, op_flags: u64, ud: u64, file: u64)
+    needs { Sys, std.Unsafe }
+{
+    if (r.tail - r32(r.sq_head)).to_u64() > r.sq_mask { r.flush() }
+    let e = r.sqes + (r.tail.to_u64() & r.sq_mask) * 64
+    w64(e, head | (fd << 32))
+    w64(e + 8, off)
+    w64(e + 16, addr)
+    w64(e + 24, len | (op_flags << 32))
+    w64(e + 32, ud)
+    w64(e + 40, file << 32)
+    w64(e + 48, 0)
+    w64(e + 56, 0)
+    r.tail += 1
+}
+
+@inline(never) @overflow(wrap)
+pub fn Ring.flush(mut r: Ring) needs { Sys, std.Unsafe } {
+    w32(r.sq_tail, r.tail)
+    while (r.tail - r32(r.sq_head)).to_u64() > r.sq_mask {
+        let _ = Sys.sc(426, r.fd, (r.tail - r32(r.sq_head)).to_u64(), 0, r.enter_flags, 0, 0)
+    }
+}
+
+/// Submits everything queued and waits for `min` completions, at most `wait_ns` if it isn't MAX.
+@inline @overflow(wrap)
+pub fn Ring.enter(mut r: Ring, min: u64, wait_ns: u64) needs { Sys, std.Unsafe } {
+    w32(r.sq_tail, r.tail)
+    let n = (r.tail - r32(r.sq_head)).to_u64()
+    if wait_ns == std.u64.MAX {
+        let _ = Sys.sc(426, r.fd, n, min, r.enter_flags | 1, 0, 0)
+        return
+    }
+    w64(r.args + 64, wait_ns / 1_000_000_000)
+    w64(r.args + 72, wait_ns % 1_000_000_000)
+    w64(r.args, 0)
+    w64(r.args + 8, 0)
+    w64(r.args + 16, r.args + 64)
+    let _ = Sys.sc(426, r.fd, n, min, r.enter_flags | 9, r.args, 24)
+}
