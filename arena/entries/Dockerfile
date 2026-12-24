@@ -20,6 +20,7 @@ WORKDIR /src
 COPY package.blood package.lock ./
 COPY src ./src
 RUN PATH="$(dirname "$(find /opt/blood -type f -name blood | head -1)"):$PATH" \
+    && blood pkg fetch \
     && blood build @MAIN@ -o /server --lto full --opt 3
 
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
