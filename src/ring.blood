@@ -3,8 +3,8 @@
 /// plain loads and stores are enough.
 namespace bh
 
-priv const RECV_BUFS: u64 = 1024
-priv const RECV_BYTES: u64 = 2048
+priv const RECV_BUFS: u64 = 256
+priv const RECV_BYTES: u64 = 32768
 priv const SQ_ENTRIES: u64 = 4096
 priv const CQ_ENTRIES: u64 = 16384
 

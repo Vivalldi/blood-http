@@ -1,0 +1,73 @@
+namespace bh
+
+/// Parses `text` out of a buffer with the slack the engine's own buffers have.
+priv fn parsed(mut q: Req, text: str) -> u64 needs { Sys, std.Unsafe } {
+    let p = pages(65_536)
+    let _ = Sys.put(p, text, text.len())
+    parse(mut q, p, text.len())
+}
+
+priv fn verdict(text: str) -> u64 needs { Sys, std.Unsafe } {
+    let q = Req {}
+    parsed(mut q, text)
+}
+
+test "a request is complete only with its last byte" {
+    provide { Sys, std.Unsafe } {
+        let text = "POST /baseline11?a=1 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n4\r\n1;e=f\r\n2\r\n0\r\n\r\n"
+        let p = pages(4096)
+        for n in 0..text.len() {
+            let _ = Sys.put(p, text, text.len())
+            let q = Req {}
+            assert parse(mut q, p, n) == MORE
+        }
+        let q = Req {}
+        assert parse(mut q, p, text.len()) == READY
+        assert q.used == text.len()
+        assert q.body_len == 2
+        assert same(q.body, "42")
+    }
+}
+
+test "framing that could smuggle a request is refused" {
+    provide { Sys, std.Unsafe } {
+        assert verdict("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n") == 400
+        assert verdict("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab") == 400
+        assert verdict("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: +1\r\n\r\na") == 400
+        assert verdict("GET / HTTP/1.1\r\nHost : x\r\n\r\n") == 400
+        assert verdict("GET / HTTP/1.1\r\nHost: x\r\nA: b\r\n c\r\n\r\n") == 400
+        assert verdict("GET / HTTP/1.1\r\n\r\n") == 400
+        assert verdict("GET / HTTP/1.1\r\nHost: x\r\nHost: x\r\n\r\n") == 400
+        assert verdict("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n") == 501
+        assert verdict("GET / HTTP/3.0\r\nHost: x\r\n\r\n") == 505
+    }
+}
+
+test "query numbers are summed, and what isn't one is ignored" {
+    provide { Sys, std.Unsafe } {
+        let q = Req {}
+        assert parsed(mut q, "GET /baseline11?a=13&b=-42&c=x&d=&e=7 HTTP/1.1\r\nHost: x\r\n\r\n") == READY
+        assert query_sum(q) == -22
+        assert query_one(q, 'b') is .Some(-42)
+        assert query_one(q, 'z') is .None
+    }
+}
+
+test "numbers of every length are written in decimal" {
+    provide { Sys, std.Unsafe } {
+        let p = pages(4096)
+        let x: u64 = 0
+        for _ in 0..200 {
+            let want = "${x}"
+            let end = put_u64(p, x)
+            assert end - p == want.len()
+            assert same(p, want)
+            assert put_exact(p + 64, x) - p - 64 == want.len()
+            assert same(p + 64, want)
+            x = if x < 12 { x + 1 } else if x % 10 == 9 { x + 1 } else if x % 10 == 0 { x + 37 } else { x * 10 - 1 }
+            if x > 1_000_000_000_000_000_000 { x = 0 }
+        }
+        assert put_i64(p, std.i64.MIN) - p == 20
+        assert same(p, "-9223372036854775808")
+    }
+}

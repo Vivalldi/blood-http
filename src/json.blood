@@ -188,7 +188,8 @@ pub fn Json.array(mut j: Json, from: u64) -> u64 needs { Sys, std.Unsafe } {
         for x in 0..n { w32(dst + x * 4, r32(src + x * 4)) }
     } else {
         // Reversed, then rotated right by `turn`: entry x lands on (turn + n - 1 - x) mod n.
-        let to = j.turn % n
+        // The narrow division takes half the time.
+        let to = if j.turn < 0x1_0000_0000 { (j.turn.to_u32() % n.to_u32()).to_u64() } else { j.turn % n }
         let x = n
         while x > 0 {
             x -= 1
@@ -289,6 +290,25 @@ pub fn Json.string(mut j: Json, from: u64) -> u64 needs { std.Unsafe } {
     i + 1
 }
 
+/// How many of the eight bytes at `a` are digits before the first that isn't.
+@inline(always) @overflow(wrap)
+priv fn digit_run(x: u64) -> u64 {
+    let t = x ^ 0x3030_3030_3030_3030
+    let other = ((t + 0x7676_7676_7676_7676) | t) & 0x8080_8080_8080_8080
+    if other == 0 { 8 } else { other.trailing_zeros() >> 3 }
+}
+
+/// The number the first `n` of the digits in `x` make, `n` from 1 to 8.
+@inline(always) @overflow(wrap)
+priv fn digit_value(x: u64, n: u64) -> u64 {
+    let v = (x ^ 0x3030_3030_3030_3030) << (64 - n * 8)
+    v = (v * 10 + (v >> 8)) & 0x00ff_00ff_00ff_00ff
+    v = (v * 100 + (v >> 16)) & 0x0000_ffff_0000_ffff
+    (v * 10_000 + (v >> 32)) & 0xffff_ffff
+}
+
+priv const STEPS: [u64; 9] = [1, 10, 100, 1000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000]
+
 /// 10^0 to 10^22, every one an exact double.
 priv const TENS: [f64; 23] = [
     1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
@@ -301,7 +321,13 @@ pub fn Json.number(mut j: Json, from: u64) -> u64 needs { Sys, std.Unsafe } {
     let i = if neg { from + 1 } else { from }
     let first = i
     let m: u64 = 0
-    while r8(i) >= '0' && r8(i) <= '9' { m = m * 10 + (r8(i) - '0').to_u64(); i += 1 }
+    while true {
+        let x = r64(i)
+        let n = digit_run(x)
+        if n > 0 { m = m * STEPS[n] + digit_value(x, n) }
+        i += n
+        if n < 8 { break }
+    }
     let count = i - first
     if count == 0 || (count > 1 && r8(first) == '0') { return 0 }
     let c = r8(i)
@@ -313,7 +339,13 @@ pub fn Json.number(mut j: Json, from: u64) -> u64 needs { Sys, std.Unsafe } {
     if c == '.' {
         i += 1
         let s = i
-        while r8(i) >= '0' && r8(i) <= '9' { m = m * 10 + (r8(i) - '0').to_u64(); i += 1 }
+        while true {
+            let x = r64(i)
+            let n = digit_run(x)
+            if n > 0 { m = m * STEPS[n] + digit_value(x, n) }
+            i += n
+            if n < 8 { break }
+        }
         if i == s { return 0 }
         count += i - s
         exp = 0i64 - (i - s).to_i64()

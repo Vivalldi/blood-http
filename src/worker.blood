@@ -23,6 +23,8 @@ priv const EOF: u32 = 16 // the receive ended; nothing is armed
 priv const AGAIN: u32 = 32 // on the `again` list
 priv const SECURE: u32 = 64
 priv const CONTINUED: u32 = 128 // 100 Continue sent for the request in progress
+priv const PAUSED: u32 = 256 // input stopped until the peer reads its responses
+priv const UNARMED: u32 = 512 // and the receive has ended
 priv const BUSY: u32 = 38 // SENDING | WAITING | AGAIN
 
 // Buffers: a 16-byte header, then the payload.
@@ -32,7 +34,10 @@ priv const B_DATA: u64 = 16
 priv const SLACK: u64 = 64
 priv const CLASSES: u64 = 14
 
-priv const SMALL_MAX: u64 = 4032
+/// Input a connection may hold: a request at the limits and its chunk framing.
+priv const HELD_MAX: u64 = MAX_BODY * 2
+
+priv const SMALL_MAX: u64 = 16_000
 priv const SMALL_BYTES: u64 = 1 << 20
 priv const LARGE_MARK: u64 = 65_536
 
@@ -43,6 +48,7 @@ priv const T_RECV: u64 = 3
 priv const T_SMALL: u64 = 4
 priv const T_LARGE: u64 = 5
 priv const T_IGNORE: u64 = 6
+priv const T_SMALL_TLS: u64 = 7
 
 pub struct Worker {
     priv ring: Ring
@@ -69,6 +75,8 @@ pub struct Worker {
     priv out: u64 = 0
     priv out_end: u64 = 0
     priv out_buf: u64 = 0
+    /// Where that buffer is full.
+    priv out_limit: u64 = 0
     priv req: Req
     priv timers: Timers
     priv json: Json
@@ -162,39 +170,53 @@ pub fn Worker.settle(mut w: Worker, slot: u64) needs { Sys, std.Unsafe } {
 }
 
 /// Ends the receive; its last completion closes the connection.
+@overflow(wrap)
 pub fn Worker.stop_recv(mut w: Worker, slot: u64) needs { Sys, std.Unsafe } {
+    let c = w.conn(slot)
+    let f = r32(c + C_FLAGS)
+    if f & UNARMED != 0 {
+        // A paused connection has no receive to end, so it gets one.
+        w32(c + C_FLAGS, f & ~(PAUSED | UNARMED))
+        w.arm_recv(slot)
+    }
+    w.cancel_recv(slot)
+}
+
+pub fn Worker.cancel_recv(mut w: Worker, slot: u64) needs { Sys, std.Unsafe } {
     w.ring.push(OP_CANCEL, 0xffff_ffff, 0, tag(T_RECV, slot), 0, 0, tag(T_IGNORE, slot), 0)
 }
 
-/// Makes room for `n` more bytes of output, moving it out of the shared buffer if it grows.
+/// Makes room for `n` more bytes of output, moving it to a larger buffer if it has to.
 @inline @overflow(wrap)
 pub fn Worker.room(mut w: Worker, n: u64) -> u64 needs { Sys, std.Unsafe } {
-    let used = w.out_end - w.out
-    if w.out_buf == 0 {
-        if used + n <= SMALL_MAX && w.out + SMALL_MAX + SLACK <= w.small + SMALL_BYTES { return w.out_end }
-    } else if used + n <= buf_cap(w.out_buf) {
-        return w.out_end
-    }
+    if w.out_end + n <= w.out_limit { return w.out_end }
     w.grow(n)
 }
 
 @inline(never) @overflow(wrap)
 pub fn Worker.grow(mut w: Worker, n: u64) -> u64 needs { Sys, std.Unsafe } {
     let used = w.out_end - w.out
-    let b = w.take(used + n)
+    let b = w.take(if w.out_buf == 0 { used + n } else { used * 2 + n })
     let _ = Sys.cpy(b + B_DATA, w.out, used)
     if w.out_buf != 0 { w.drop_buf(w.out_buf) }
     w.out_buf = b
     w.out = b + B_DATA
     w.out_end = w.out + used
+    w.out_limit = w.out + buf_cap(b)
     w.out_end
 }
 
-@inline
-pub fn Worker.begin_out(mut w: Worker) {
-    w.out = w.small + w.small_n
-    w.out_end = w.out
+@inline @overflow(wrap)
+pub fn Worker.begin_out(mut w: Worker, slot: u64) needs { Sys, std.Unsafe } {
     w.out_buf = 0
+    if r32(w.conn(slot) + C_FLAGS) & SECURE != 0 {
+        w.out = addr(mut w.tls.stage)
+        w.out_limit = w.out + STAGE_BYTES
+    } else {
+        w.out = w.small + w.small_n
+        w.out_limit = if w.small_n + SMALL_MAX + SLACK <= SMALL_BYTES { w.out + SMALL_MAX } else { w.out }
+    }
+    w.out_end = w.out
 }
 
 /// Sends what the connection's handlers wrote.
@@ -206,7 +228,7 @@ pub fn Worker.finish_out(mut w: Worker, slot: u64) needs { Sys, std.Unsafe } {
         return
     }
     let c = w.conn(slot)
-    if r32(c + C_FLAGS) & SECURE != 0 { w.seal_out(slot); return }
+    if r32(c + C_FLAGS) & SECURE != 0 { w.seal_out(slot, n); return }
     if w.out_buf == 0 {
         w.ring.push(OP_SEND | ((FIXED | QUIET) << 8), slot, 0, w.out, n, SEND_NOW,
             tag(T_SMALL, slot | ((w.small_n >> 4) << 24) | (n << 42)), 0)
@@ -274,11 +296,29 @@ pub fn Worker.input(mut w: Worker, slot: u64, p: u64, n: u64) needs { Sys, std.U
     w.stash(slot, p, n)
     let len = r32(c + C_RX_LEN)
     if f & BUSY == 0 && len >= r32(c + C_NEED) { w.resume(slot) }
-    if r32(c + C_RX_LEN).to_u64() > MAX_BODY * 2 {
-        // A request that never ends, or requests from a peer that reads no responses.
+    if r32(c + C_RX_LEN).to_u64() > HELD_MAX {
         f = r32(c + C_FLAGS)
-        w32(c + C_FLAGS, f | CLOSING)
-        w.stop_recv(slot)
+        if f & (PAUSED | CLOSING) != 0 { return }
+        if f & BUSY != 0 {
+            // More requests than their sender reads responses to: let TCP hold the rest.
+            w32(c + C_FLAGS, f | PAUSED)
+            w.cancel_recv(slot)
+        } else {
+            // One request that never ends.
+            w32(c + C_FLAGS, f | CLOSING)
+            w.stop_recv(slot)
+        }
+    }
+}
+
+/// Receives again on a paused connection that has worked off its input.
+@inline @overflow(wrap)
+pub fn Worker.reopen(mut w: Worker, slot: u64) needs { Sys, std.Unsafe } {
+    let c = w.conn(slot)
+    let f = r32(c + C_FLAGS)
+    if f & UNARMED != 0 && f & CLOSING == 0 && r32(c + C_RX_LEN).to_u64() <= MAX_BODY {
+        w32(c + C_FLAGS, f & ~(PAUSED | UNARMED))
+        w.arm_recv(slot)
     }
 }
 
@@ -295,19 +335,21 @@ pub fn Worker.resume(mut w: Worker, slot: u64) needs { Sys, std.Unsafe } {
         w.drop_buf(b)
         w64(c + C_RX, 0)
         w32(c + C_RX_LEN, 0)
+        w.reopen(slot)
         return
     }
     if used > 0 {
         let _ = Sys.mov(b + B_DATA, b + B_DATA + used, n - used)
         w32(c + C_RX_LEN, (n - used).to_u32())
     }
+    w.reopen(slot)
 }
 
 /// Serves the complete requests at `[p, p + n)` and returns how many bytes they took.
 @overflow(wrap)
 pub fn Worker.serve(mut w: Worker, slot: u64, p: u64, n: u64) -> u64 needs { Sys, std.Unsafe } {
     let c = w.conn(slot)
-    w.begin_out()
+    w.begin_out(slot)
     w32(c + C_NEED, 0)
     let at: u64 = 0
     while at < n {
@@ -355,12 +397,19 @@ pub fn Worker.on_recv(mut w: Worker, slot: u64, res: i32, flags: u32) needs { Sy
         if r32(c + C_FLAGS) & SECURE != 0 { w.tls_input(slot, p, res.to_u64()) }
         else { w.input(slot, p, res.to_u64()) }
         w.ring.give_buf(id)
-        if flags & 2 == 0 { w.arm_recv(slot) }
+        if flags & 2 != 0 { return }
+        let f = r32(c + C_FLAGS)
+        if f & PAUSED == 0 { w.arm_recv(slot) } else { w32(c + C_FLAGS, f | UNARMED); w.reopen(slot) }
         return
     }
     if flags & 1 != 0 { w.ring.give_buf((flags >> 16).to_u64()) }
     if flags & 2 != 0 { return }
     let f = r32(c + C_FLAGS)
+    if f & PAUSED != 0 && (res == -125 || res == -105) && f & CLOSING == 0 {
+        w32(c + C_FLAGS, f | UNARMED)
+        w.reopen(slot)
+        return
+    }
     if res == -105 && f & CLOSING == 0 {
         // Every buffer was in use; this round gives them back.
         w.arm_recv(slot)
@@ -372,13 +421,13 @@ pub fn Worker.on_recv(mut w: Worker, slot: u64, res: i32, flags: u32) needs { Sy
 
 /// A quiet send that didn't go through whole: the socket is full, or gone.
 @inline(never) @overflow(wrap)
-pub fn Worker.on_small(mut w: Worker, ud: u64, res: i32) needs { Sys, std.Unsafe } {
+pub fn Worker.on_small(mut w: Worker, ud: u64, res: i32, sent: u64) needs { Sys, std.Unsafe } {
     let slot = ud & 0xff_ffff
     let c = w.conn(slot)
     let f = r32(c + C_FLAGS)
     if f & LIVE == 0 { return }
     let n = (ud >> 42) & 0x3fff
-    let from = w.small_prev + (((ud >> 24) & 0x3_ffff) << 4)
+    let from = sent + (((ud >> 24) & 0x3_ffff) << 4)
     if res < 0 && res != -11 {
         w32(c + C_FLAGS, f | CLOSING)
         if f & EOF == 0 { w.stop_recv(slot) }
@@ -404,7 +453,8 @@ pub fn Worker.on_large(mut w: Worker, slot: u64, res: i32) needs { Sys, std.Unsa
     if f & CLOSING != 0 {
         if f & (EOF | WAITING) == 0 { w.stop_recv(slot) }
     } else if f & BUSY == 0 {
-        if f & SECURE != 0 { w.tls_resume(slot) } else { w.resume(slot) }
+        w.resume(slot)
+        if f & SECURE != 0 { w.tls_flush(slot) }
     }
     w.settle(slot)
 }
@@ -440,7 +490,7 @@ pub fn Worker.on_time(mut w: Worker) needs { Sys, std.Unsafe } {
         let f = r32(c + C_FLAGS) & ~WAITING
         w32(c + C_FLAGS, f)
         w.req.close = f & CLOSING != 0
-        w.begin_out()
+        w.begin_out(slot)
         w.answer_number(ms.to_i64())
         w.finish_out(slot)
         if f & CLOSING != 0 {
@@ -465,7 +515,10 @@ pub fn Worker.on_again(mut w: Worker) needs { Sys, std.Unsafe } {
         if f & AGAIN == 0 { continue }
         f &= ~AGAIN
         w32(c + C_FLAGS, f)
-        if f & BUSY == 0 && f & CLOSING == 0 { w.resume(slot) }
+        if f & BUSY == 0 && f & CLOSING == 0 {
+            w.resume(slot)
+            if f & SECURE != 0 { w.tls_flush(slot) }
+        }
         w.settle(slot)
     }
 }
@@ -489,6 +542,7 @@ pub fn Worker.run(mut w: Worker) needs { Sys, std.Unsafe } {
         w.small_prev = w.small
         w.small = other
         w.small_n = 0
+        if w.tls_listener != 0 { w.tls.flip() }
         w.round += 1
         if w.round == 0 { w.round = 1 }
 
@@ -503,7 +557,8 @@ pub fn Worker.run(mut w: Worker) needs { Sys, std.Unsafe } {
             let t = ud >> 56
             if t == T_RECV { w.on_recv(ud & 0xff_ffff, res, flags) }
             else if t == T_LARGE { w.on_large(ud & 0xff_ffff, res) }
-            else if t == T_SMALL { w.on_small(ud, res) }
+            else if t == T_SMALL { w.on_small(ud, res, w.small_prev) }
+            else if t == T_SMALL_TLS { w.on_small(ud, res, addr(mut w.tls.sealed_prev)) }
             else if t <= T_ACCEPT_TLS { w.on_accept(t, res, flags) }
         }
         w32(w.ring.cq_head, head)
