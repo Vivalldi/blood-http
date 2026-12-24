@@ -86,9 +86,4 @@ fn number(mut w: bh.Worker, x: i64) {
     w.wire.push_bytes(digits[0..n])
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, bh.Sys, Arena } {
-        let settings = arena.settings().from_env() catch { bh.BadSettings { why } => { std.sys.Stdio.eprintln(why); return 1 } }
-        bh.serve_raw(settings)
-    }
-}
+pub fn main() -> u8 { provide { std.sys.Host, bh.Sys, Arena } { bh.run_raw(arena.settings()) } }

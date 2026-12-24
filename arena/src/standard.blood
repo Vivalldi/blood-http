@@ -64,9 +64,4 @@ fn param(req: http.Request) -> [u8] from { req } {
     req.rx.view_range(at, at + req.params[0].len.to_u64())
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, bh.Sys, Arena } {
-        let settings = arena.settings().from_env() catch { bh.BadSettings { why } => { std.sys.Stdio.eprintln(why); return 1 } }
-        bh.serve(settings)
-    }
-}
+pub fn main() -> u8 { provide { std.sys.Host, bh.Sys, Arena } { bh.run(arena.settings()) } }

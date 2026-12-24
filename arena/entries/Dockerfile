@@ -1,8 +1,8 @@
-# blood-http: an HTTP/1.1 and TLS 1.3 engine in Blood on raw io_uring.
+# @TITLE@
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS build
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates clang-18 curl git lld-18 patch \
+        ca-certificates clang-18 curl git lld-18 \
     && rm -rf /var/lib/apt/lists/* \
     && ln -s clang-18 /usr/bin/clang && ln -s ld.lld-18 /usr/bin/ld.lld
 
@@ -15,15 +15,14 @@ RUN curl -fsSL -o /tmp/blood.tar.gz \
     && mkdir /opt/blood && tar -xzf /tmp/blood.tar.gz -C /opt/blood \
     && rm /tmp/blood.tar.gz
 
+# package.blood names the library's commit, and package.lock the contents of every dependency.
 WORKDIR /src
-COPY fetch-tls.sh tls.patch ./
-RUN ./fetch-tls.sh
-COPY package.blood package.lock workspace.blood ./
+COPY package.blood package.lock ./
 COPY src ./src
 RUN PATH="$(dirname "$(find /opt/blood -type f -name blood | head -1)"):$PATH" \
-    && blood build bh.main -o /blood-http --lto full --opt 3
+    && blood build @MAIN@ -o /server --lto full --opt 3
 
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
-COPY --from=build /blood-http /blood-http
+COPY --from=build /server /server
 EXPOSE 8080 8081
-ENTRYPOINT ["/blood-http"]
+ENTRYPOINT ["/server"]

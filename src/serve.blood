@@ -101,15 +101,25 @@ priv fn Settings.check(s: Settings) fails { BadSettings } {
     }
 }
 
+/// [[serve]] with [[Settings.from_env]]: all a `main` has to do.
+///
+///     pub fn main() -> u8 { provide { std.sys.Host, bh.Sys, MyApp } { bh.run(bh.Settings {}) } }
+pub fn run(settings: Settings) -> u8 needs { http.App, Sys, std.sys.Env, std.sys.Fs } {
+    let from_env = settings.clone().from_env() catch { BadSettings { why } => { say(why); return 1 } }
+    serve(from_env)
+}
+
+/// The same for [[serve_raw]].
+pub fn run_raw(settings: Settings) -> u8 needs { Raw, Sys, std.sys.Env, std.sys.Fs } {
+    let from_env = settings.clone().from_env() catch { BadSettings { why } => { say(why); return 1 } }
+    serve_raw(from_env)
+}
+
 /// Runs the provided `http.App` until a signal stops it. Returns the process's exit code: 0 after a
 /// clean stop, 1 with the reason on stderr if it couldn't start.
 ///
 /// Workers are processes: what an app keeps in memory, each has its own copy of, made when the
 /// server started. Keep what they must share somewhere else, or set `workers` to 1.
-///
-/// `Sys` is what the server itself needs of the machine, besides the files it reads:
-///
-///     provide { std.sys.Host, bh.Sys, MyApp } { bh.serve(bh.Settings {}) }
 pub fn serve(settings: Settings) -> u8 needs { http.App, Sys, std.sys.Fs } {
     let router = http.compile_app() catch { _ => { say("two routes conflict"); return 1 } }
     provide { Raw.App } { supervise(settings, .Some(router)) }
@@ -387,7 +397,7 @@ priv fn end_children(children: Vec<Child>, only_old: bool) needs { Sys } {
     for c in children { if c.old || !only_old { let _ = Sys.sc(62, c.pid, 9, 0, 0, 0, 0) } }
 }
 
-priv fn start(plan: Plan, seat: u64, stop: u64, hold: u64, mut children: Vec<Child>) -> bool needs { Raw, Sys, std.sys.Fs } {
+priv fn start(plan: Plan, seat: u64, stop: u64, hold: u64, mut children: Vec<Child>) -> bool needs { Raw, Sys } {
     let pid = Sys.fork()
     if pid == 0 {
         let _ = Sys.sc(3, hold, 0, 0, 0, 0, 0)
@@ -401,7 +411,7 @@ priv fn start(plan: Plan, seat: u64, stop: u64, hold: u64, mut children: Vec<Chi
 
 /// The life of a worker process.
 @overflow(wrap)
-priv fn work(plan: Plan, seat: u64, stop: u64) needs { Raw, Sys, std.sys.Fs } {
+priv fn work(plan: Plan, seat: u64, stop: u64) needs { Raw, Sys } {
     // Leave with the supervisor, whatever ends it.
     let _ = Sys.sc(157, 1, 9, 0, 0, 0, 0)
     // The others' sockets are the supervisor's to keep open, not this worker's.
