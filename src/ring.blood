@@ -8,11 +8,13 @@ priv const RECV_BYTES: u64 = 32768
 priv const SQ_ENTRIES: u64 = 4096
 priv const CQ_ENTRIES: u64 = 16384
 
+priv const OP_POLL: u64 = 6
 priv const OP_ACCEPT: u64 = 13
 priv const OP_CANCEL: u64 = 14
 priv const OP_CLOSE: u64 = 19
 priv const OP_SEND: u64 = 26
 priv const OP_RECV: u64 = 27
+priv const OP_SHUTDOWN: u64 = 34
 
 priv const FIXED: u64 = 1
 priv const PICK_BUF: u64 = 0x20
@@ -42,7 +44,7 @@ pub struct Ring {
 
 /// Opens the ring, a sparse direct-descriptor table of `files` slots and the receive buffers.
 @overflow(wrap)
-pub fn Ring.open(files: u64) -> Option<Ring> needs { Sys, std.Unsafe } {
+pub fn Ring.open(files: u64) -> Option<Ring> needs { Sys } {
     let page = pages(8192)
     // CQSIZE | SUBMIT_ALL | COOP_TASKRUN | SINGLE_ISSUER | DEFER_TASKRUN | NO_SQARRAY
     let flags: u32 = 0x13188
@@ -113,7 +115,7 @@ pub fn Ring.open(files: u64) -> Option<Ring> needs { Sys, std.Unsafe } {
 
 /// Returns receive buffer `id` to the kernel at the next `publish_bufs`.
 @inline(always) @overflow(wrap)
-pub fn Ring.give_buf(mut r: Ring, id: u64) needs { std.Unsafe } {
+pub fn Ring.give_buf(mut r: Ring, id: u64) needs { Sys } {
     let e = r.buf_ring + (r.buf_tail & (RECV_BUFS - 1)) * 16
     w64(e, r.bufs + id * RECV_BYTES)
     w32(e + 8, RECV_BYTES.to_u32())
@@ -122,12 +124,12 @@ pub fn Ring.give_buf(mut r: Ring, id: u64) needs { std.Unsafe } {
 }
 
 @inline(always)
-pub fn Ring.publish_bufs(r: Ring) needs { std.Unsafe } { w16(r.buf_ring + 14, r.buf_tail.to_u16()) }
+pub fn Ring.publish_bufs(r: Ring) needs { Sys } { w16(r.buf_ring + 14, r.buf_tail.to_u16()) }
 
 /// Queues one entry, submitting first if the queue is full.
 @inline @overflow(wrap)
 pub fn Ring.push(mut r: Ring, head: u64, fd: u64, off: u64, addr: u64, len: u64, op_flags: u64, ud: u64, file: u64)
-    needs { Sys, std.Unsafe }
+    needs { Sys }
 {
     if (r.tail - r32(r.sq_head)).to_u64() > r.sq_mask { r.flush() }
     let e = r.sqes + (r.tail.to_u64() & r.sq_mask) * 64
@@ -143,7 +145,7 @@ pub fn Ring.push(mut r: Ring, head: u64, fd: u64, off: u64, addr: u64, len: u64,
 }
 
 @inline(never) @overflow(wrap)
-pub fn Ring.flush(mut r: Ring) needs { Sys, std.Unsafe } {
+pub fn Ring.flush(mut r: Ring) needs { Sys } {
     w32(r.sq_tail, r.tail)
     while (r.tail - r32(r.sq_head)).to_u64() > r.sq_mask {
         let _ = Sys.sc(426, r.fd, (r.tail - r32(r.sq_head)).to_u64(), 0, r.enter_flags, 0, 0)
@@ -152,7 +154,7 @@ pub fn Ring.flush(mut r: Ring) needs { Sys, std.Unsafe } {
 
 /// Submits everything queued and waits for `min` completions, at most `wait_ns` if it isn't MAX.
 @inline @overflow(wrap)
-pub fn Ring.enter(mut r: Ring, min: u64, wait_ns: u64) needs { Sys, std.Unsafe } {
+pub fn Ring.enter(mut r: Ring, min: u64, wait_ns: u64) needs { Sys } {
     w32(r.sq_tail, r.tail)
     let n = (r.tail - r32(r.sq_head)).to_u64()
     if wait_ns == std.u64.MAX {

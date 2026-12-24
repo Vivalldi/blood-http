@@ -3,7 +3,6 @@
 namespace bh
 
 priv const MAX_HEAD: u64 = 16_384
-priv const MAX_BODY: u64 = 2_097_152
 
 /// Parser verdicts. Anything from 400 up is the status to refuse with.
 priv const MORE: u64 = 0
@@ -12,17 +11,25 @@ priv const READY: u64 = 1
 @derive(Copy)
 pub struct Req {
     /// 1 GET, 2 POST, 3 HEAD, 4 anything else.
-    priv method: u64 = 0
-    priv path: u64 = 0
-    priv path_len: u64 = 0
-    priv query: u64 = 0
-    priv query_end: u64 = 0
-    priv close: bool = false
-    priv expect: bool = false
-    priv body: u64 = 0
-    priv body_len: u64 = 0
+    pub method: u64 = 0
+    /// Where the method is, and the header lines are.
+    pub start: u64 = 0
+    pub fields: u64 = 0
+    pub fields_end: u64 = 0
+    pub field_n: u64 = 0
+    pub http10: bool = false
+    /// The largest body accepted; a longer one is a 413.
+    pub max_body: u64 = 1_048_576
+    pub path: u64 = 0
+    pub path_len: u64 = 0
+    pub query: u64 = 0
+    pub query_end: u64 = 0
+    pub close: bool = false
+    pub expect: bool = false
+    pub body: u64 = 0
+    pub body_len: u64 = 0
     /// Bytes of input this request took, or after `MORE`, how many are needed before another look.
-    priv used: u64 = 0
+    pub used: u64 = 0
 }
 
 @inline @overflow(wrap)
@@ -36,7 +43,7 @@ priv fn is_token(b: u8) -> bool {
 
 /// Whether the `text.len()` bytes at `p` are `text`, ignoring ASCII case. `text` is lower case.
 @inline @overflow(wrap)
-priv fn same_nocase(p: u64, text: [u8]) -> bool needs { std.Unsafe } {
+priv fn same_nocase(p: u64, text: [u8]) -> bool needs { Sys } {
     for i in 0..text.len() {
         if r8(p + i) | 0x20 != text[i] { return false }
     }
@@ -44,7 +51,7 @@ priv fn same_nocase(p: u64, text: [u8]) -> bool needs { std.Unsafe } {
 }
 
 @inline @overflow(wrap)
-priv fn same(p: u64, text: [u8]) -> bool needs { std.Unsafe } {
+pub fn same(p: u64, text: [u8]) -> bool needs { Sys } {
     for i in 0..text.len() {
         if r8(p + i) != text[i] { return false }
     }
@@ -54,7 +61,7 @@ priv fn same(p: u64, text: [u8]) -> bool needs { std.Unsafe } {
 /// First byte at or after `a` that can't be in a field value: a control byte other than a tab.
 /// May answer past the end of the input; the caller compares.
 @inline @overflow(wrap)
-priv fn value_end(a: u64, end: u64) -> u64 needs { std.Unsafe } {
+priv fn value_end(a: u64, end: u64) -> u64 needs { Sys } {
     let i = a
     while i < end {
         let x = r64(i)
@@ -69,7 +76,7 @@ priv fn value_end(a: u64, end: u64) -> u64 needs { std.Unsafe } {
 
 /// Whether the comma-separated list in `[a, b)` holds `token`.
 @overflow(wrap)
-priv fn has_token(a: u64, b: u64, token: [u8]) -> bool needs { std.Unsafe } {
+priv fn has_token(a: u64, b: u64, token: [u8]) -> bool needs { Sys } {
     let i = a
     while i < b {
         while i < b && (r8(i) == ' ' || r8(i) == '\t' || r8(i) == ',') { i += 1 }
@@ -84,7 +91,7 @@ priv fn has_token(a: u64, b: u64, token: [u8]) -> bool needs { std.Unsafe } {
 
 /// Parses the request at `[p, p + n)`. A chunked body is decoded in place.
 @overflow(wrap)
-priv fn parse(mut q: Req, p: u64, n: u64) -> u64 needs { Sys, std.Unsafe } {
+priv fn parse(mut q: Req, p: u64, n: u64) -> u64 needs { Sys } {
     let end = p + n
     q.used = 0
     q.expect = false
@@ -98,6 +105,7 @@ priv fn parse(mut q: Req, p: u64, n: u64) -> u64 needs { Sys, std.Unsafe } {
         return MORE
     }
     let head = r32(i)
+    q.start = start
     if head == 0x2054_4547 {
         q.method = 1
         i += 4
@@ -155,6 +163,9 @@ priv fn parse(mut q: Req, p: u64, n: u64) -> u64 needs { Sys, std.Unsafe } {
     if r8(i + 8) != '\r' || r8(i + 9) != '\n' { return 400 }
     i += 10
     q.close = http10
+    q.http10 = http10
+    q.fields = i
+    q.field_n = 0
 
     let length: u64 = std.u64.MAX
     let chunked = false
@@ -163,9 +174,11 @@ priv fn parse(mut q: Req, p: u64, n: u64) -> u64 needs { Sys, std.Unsafe } {
         if end - i < 2 { return if end - start > MAX_HEAD { 431 } else { MORE } }
         if r8(i) == '\r' {
             if r8(i + 1) != '\n' { return 400 }
+            q.fields_end = i
             i += 2
             break
         }
+        q.field_n += 1
         let name = i
         while i < end && is_token(r8(i)) { i += 1 }
         if i == end { return if end - start > MAX_HEAD { 431 } else { MORE } }
@@ -226,7 +239,7 @@ priv fn parse(mut q: Req, p: u64, n: u64) -> u64 needs { Sys, std.Unsafe } {
         q.used = i - p
         return READY
     }
-    if length > MAX_BODY { return 413 }
+    if length > q.max_body { return 413 }
     q.body_len = length
     q.used = i - p + length
     if end - i < length { MORE } else { READY }
@@ -234,7 +247,7 @@ priv fn parse(mut q: Req, p: u64, n: u64) -> u64 needs { Sys, std.Unsafe } {
 
 /// Walks the chunks once to see that they are all here, then packs their data together.
 @overflow(wrap)
-priv fn parse_chunks(mut q: Req, p: u64, end: u64) -> u64 needs { Sys, std.Unsafe } {
+priv fn parse_chunks(mut q: Req, p: u64, end: u64) -> u64 needs { Sys } {
     let i = q.body
     let total: u64 = 0
     while true {
@@ -260,7 +273,7 @@ priv fn parse_chunks(mut q: Req, p: u64, end: u64) -> u64 needs { Sys, std.Unsaf
         i += 2
         if size == 0 { break }
         total += size
-        if total > MAX_BODY { return 413 }
+        if total > q.max_body { return 413 }
         if end - i < size + 2 {
             q.used = i - p + size + 7
             return MORE
@@ -304,7 +317,7 @@ priv fn parse_chunks(mut q: Req, p: u64, end: u64) -> u64 needs { Sys, std.Unsaf
 
 /// A whole number in `[a, b)`, or `None`.
 @inline @overflow(wrap)
-priv fn number(a: u64, b: u64) -> Option<i64> needs { std.Unsafe } {
+pub fn number(a: u64, b: u64) -> Option<i64> needs { Sys } {
     let i = a
     let neg = i < b && r8(i) == '-'
     if neg { i += 1 }
@@ -319,27 +332,9 @@ priv fn number(a: u64, b: u64) -> Option<i64> needs { std.Unsafe } {
     .Some(if neg { (0u64 - x).to_i64() } else { x.to_i64() })
 }
 
-/// The sum of the query's whole-number parameters.
-@inline @overflow(wrap)
-priv fn query_sum(q: Req) -> i64 needs { std.Unsafe } {
-    let sum: i64 = 0
-    let i = q.query
-    while i < q.query_end {
-        while i < q.query_end && r8(i) != '=' && r8(i) != '&' { i += 1 }
-        if i < q.query_end && r8(i) == '=' {
-            let v = i + 1
-            i = v
-            while i < q.query_end && r8(i) != '&' { i += 1 }
-            if number(v, i) is .Some(x) { sum += x }
-        }
-        i += 1
-    }
-    sum
-}
-
 /// The whole number the query gives for the one-letter key `key`.
 @overflow(wrap)
-priv fn query_one(q: Req, key: u8) -> Option<i64> needs { std.Unsafe } {
+pub fn query_one(q: Req, key: u8) -> Option<i64> needs { Sys } {
     let i = q.query
     while i < q.query_end {
         let s = i

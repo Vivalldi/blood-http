@@ -1,0 +1,86 @@
+/// Puts any `http.App` behind the engine.
+namespace bh
+
+/// Marks `trailers` as carrying a delay. No request has trailers this long.
+priv const DELAYED: u32 = 0xffff_fff0
+
+/// Holds the response this handler returns back for `ms` milliseconds, without holding anything else
+/// up: the worker goes on serving other connections.
+///
+///     fn handle(mut req: http.Request) -> http.Response {
+///         bh.delay(mut req, 250)
+///         http.Response.text(200, "a quarter of a second later")
+///     }
+pub fn delay(mut req: http.Request, ms: u32) { req.trailers = std.bytes.Span { off: ms, len: DELAYED } }
+
+/// Answers through the provided `http.App`. [[serve]] sets this up.
+pub layer Raw.App: Raw needs { http.App, Sys } {
+    fn route(mut w: Worker, slot: u64) { w.answer_app(slot) }
+    fn due(mut w: Worker, value: u64) {
+        let n = r64(value + B_LEN)
+        let o = w.room(n)
+        let _ = Sys.cpy(o, value + B_DATA, n)
+        w.out_end = o + n
+        w.drop_buf(value)
+    }
+}
+
+/// The method as `http` names it, or `None` for one it doesn't know.
+priv fn method_of(q: Req) -> Option<http.Method> needs { Sys } {
+    if q.method == 1 { return .Some(.Get) }
+    if q.method == 2 { return .Some(.Post) }
+    if q.method == 3 { return .Some(.Head) }
+    let p = q.start
+    if same(p, "PUT ") { return .Some(.Put) }
+    if same(p, "DELETE ") { return .Some(.Delete) }
+    if same(p, "PATCH ") { return .Some(.Patch) }
+    if same(p, "OPTIONS ") { return .Some(.Options) }
+    if same(p, "TRACE ") { return .Some(.Trace) }
+    if same(p, "QUERY ") { return .Some(.Query) }
+    .None
+}
+
+@inline(always) @overflow(wrap)
+priv fn span(from: u64, to: u64, base: u64) -> std.bytes.Span {
+    std.bytes.Span { off: (from - base).to_u32(), len: (to - from).to_u32() }
+}
+
+@overflow(wrap)
+pub fn Worker.answer_app(mut w: Worker, slot: u64) needs { http.App, Sys } {
+    let q = w.req
+    let .Some(method) = method_of(q) else { w.refuse(501); return }
+    // The app gets a copy: the receive buffer goes back to the kernel.
+    let base = q.start
+    w.request.rx.clear()
+    append(mut w.request.rx, base, q.body + q.body_len - base)
+    w.request.head = http.RequestHead {
+        method
+        target: span(q.path, q.query_end, base)
+        path_len: q.path_len.to_u32()
+        minor: if q.http10 { 0 } else { 1 }
+        headers: span(q.fields, q.fields_end, base)
+        header_count: q.field_n.to_u32()
+        content_length: q.body_len
+        chunked: false
+        keep_alive: !q.close
+    }
+    w.request.body_span = span(q.body, q.body + q.body_len, base)
+    w.request.trailers = std.bytes.Span { off: 0, len: 0 }
+    let answer = match w.router {
+        .Some(router) => http.dispatch(router, mut w.request)
+        .None => http.Response.status(500)
+    }
+    w.wire.clear()
+    http.write_response(mut w.wire, answer, w.date.view_of(), q.close, if q.method == 3 { .HeadOnly } else { .Full })
+    let n = w.wire.len()
+    if w.request.trailers.len == DELAYED {
+        let b = w.take(n)
+        let _ = Sys.put(b + B_DATA, w.wire.view_of(), n)
+        w64(b + B_LEN, n)
+        w.defer_reply(slot, w.request.trailers.off.to_u64(), b)
+        return
+    }
+    let o = w.room(n)
+    let _ = Sys.put(o, w.wire.view_of(), n)
+    w.out_end = o + n
+}

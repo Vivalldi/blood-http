@@ -1,0 +1,461 @@
+/// Starting, stopping and looking after a server: one worker process per CPU, and the process that
+/// forked them, which owns the listening sockets.
+///
+/// - `SIGTERM`, `SIGINT`: stop accepting, finish what is under way for up to `grace_ms`, exit. A
+///   second one ends it at once.
+/// - `SIGHUP`: start new workers, which read the certificate again, and let the old ones finish. No
+///   connection is refused meanwhile.
+/// - A worker that ends by itself, such as by a trap in a handler, is replaced. Only its own
+///   connections are lost.
+namespace bh
+
+/// How a server listens and what it puts up with. The defaults suit a server that faces clients.
+pub struct Settings {
+    /// `0.0.0.0`, another IPv4 address, or `::` for IPv4 and IPv6.
+    pub address: str = "0.0.0.0"
+    /// 0 for no plain HTTP.
+    pub port: u16 = 8080
+    /// 0 for no HTTPS.
+    pub tls_port: u16 = 0
+    /// PEM files with the certificate chain and its key.
+    pub cert: str = ""
+    pub key: str = ""
+    /// 0 for one per CPU this process may use, by its affinity and its cgroup's quota.
+    pub workers: u64 = 0
+    /// Keep each worker on a CPU of its own, if there is one for each.
+    pub pin: bool = true
+    /// Connections each worker holds. 0 for as many as the descriptor limit allows, up to a share
+    /// of 1.5 million.
+    pub connections: u64 = 0
+    /// The largest request body. A longer one is a 413.
+    pub max_body: u64 = 1_048_576
+    /// How long a connection may go without a request.
+    pub idle_ms: u32 = 75_000
+    /// How long one request, or a TLS handshake, may take to arrive.
+    pub request_ms: u32 = 30_000
+    /// How long a peer may take to accept a response.
+    pub send_ms: u32 = 60_000
+    /// How long connections get to finish when the server stops.
+    pub grace_ms: u32 = 10_000
+    /// A path that answers with the server's counters, for Prometheus. Empty for none; anyone who
+    /// can reach the port can read it.
+    pub stats_path: str = ""
+}
+
+pub struct BadSettings { pub why: str }
+
+/// These settings with what the environment says instead: `BH_ADDRESS`, `BH_PORT`, `BH_TLS_PORT`,
+/// `BH_CERT`, `BH_KEY`, `BH_WORKERS`, `BH_PIN` (`0` or `1`), `BH_CONNECTIONS`, `BH_MAX_BODY`,
+/// `BH_IDLE_MS`, `BH_REQUEST_MS`, `BH_SEND_MS`, `BH_GRACE_MS` and `BH_STATS_PATH`.
+pub fn Settings.from_env(move s: Settings) -> Settings needs { std.sys.Env } fails { BadSettings } {
+    if std.sys.Env.var("BH_ADDRESS") is .Some(v) { s.address = v }
+    if std.sys.Env.var("BH_CERT") is .Some(v) { s.cert = v }
+    if std.sys.Env.var("BH_KEY") is .Some(v) { s.key = v }
+    if std.sys.Env.var("BH_STATS_PATH") is .Some(v) { s.stats_path = v }
+    s.port = env_number("BH_PORT", s.port.to_u64(), 65_535)?.to_u16()
+    s.tls_port = env_number("BH_TLS_PORT", s.tls_port.to_u64(), 65_535)?.to_u16()
+    s.workers = env_number("BH_WORKERS", s.workers, MOST_WORKERS)?
+    s.pin = env_number("BH_PIN", if s.pin { 1 } else { 0 }, 1)? == 1
+    s.connections = env_number("BH_CONNECTIONS", s.connections, MOST_SLOTS)?
+    s.max_body = env_number("BH_MAX_BODY", s.max_body, MOST_BODY)?
+    s.idle_ms = env_number("BH_IDLE_MS", s.idle_ms.to_u64(), MOST_MS)?.to_u32()
+    s.request_ms = env_number("BH_REQUEST_MS", s.request_ms.to_u64(), MOST_MS)?.to_u32()
+    s.send_ms = env_number("BH_SEND_MS", s.send_ms.to_u64(), MOST_MS)?.to_u32()
+    s.grace_ms = env_number("BH_GRACE_MS", s.grace_ms.to_u64(), MOST_MS)?.to_u32()
+    s
+}
+
+priv fn env_number(name: str, now: u64, most: u64) -> u64 needs { std.sys.Env } fails { BadSettings } {
+    let .Some(text) = std.sys.Env.var(name) else { return now }
+    let x = whole_of(text)
+    if x > most { fail BadSettings { why: "${name} is '${text}'; it takes a whole number up to ${most}" } }
+    x
+}
+
+/// The number `text` is, or `u64.MAX` if it isn't one.
+@overflow(wrap)
+priv fn whole_of(text: [u8]) -> u64 {
+    if text.len() == 0 || text.len() > 18 { return std.u64.MAX }
+    let x: u64 = 0
+    for c in text {
+        if c < '0' || c > '9' { return std.u64.MAX }
+        x = x * 10 + (c - '0').to_u64()
+    }
+    x
+}
+
+/// Room for a million connections, however few workers share them.
+priv const FLEET: u64 = 1_572_864
+priv const MOST_WORKERS: u64 = 1024
+priv const MOST_SLOTS: u64 = 1_048_576
+priv const MOST_BODY: u64 = 268_435_456
+priv const MOST_MS: u64 = 86_400_000
+
+priv fn Settings.check(s: Settings) fails { BadSettings } {
+    if s.port == 0 && s.tls_port == 0 { fail BadSettings { why: "neither port nor tls_port is set" } }
+    if s.workers > MOST_WORKERS { fail BadSettings { why: "at most ${MOST_WORKERS} workers" } }
+    if s.connections > MOST_SLOTS { fail BadSettings { why: "at most ${MOST_SLOTS} connections per worker" } }
+    if s.max_body > MOST_BODY { fail BadSettings { why: "max_body is at most ${MOST_BODY}" } }
+    for ms in [s.idle_ms, s.request_ms, s.send_ms, s.grace_ms] {
+        if ms == 0 || ms.to_u64() > MOST_MS { fail BadSettings { why: "times go from 1 ms to a day" } }
+    }
+}
+
+/// Runs the provided `http.App` until a signal stops it. Returns the process's exit code: 0 after a
+/// clean stop, 1 with the reason on stderr if it couldn't start.
+///
+/// Workers are processes: what an app keeps in memory, each has its own copy of, made when the
+/// server started. Keep what they must share somewhere else, or set `workers` to 1.
+///
+/// `Sys` is what the server itself needs of the machine, besides the files it reads:
+///
+///     provide { std.sys.Host, bh.Sys, MyApp } { bh.serve(bh.Settings {}) }
+pub fn serve(settings: Settings) -> u8 needs { http.App, Sys, std.sys.Fs } {
+    let router = http.compile_app() catch { _ => { say("two routes conflict"); return 1 } }
+    provide { Raw.App } { supervise(settings, .Some(router)) }
+}
+
+/// The same for the engine's own handler interface.
+pub fn serve_raw(settings: Settings) -> u8 needs { Raw, Sys, std.sys.Fs } {
+    supervise(settings, .None)
+}
+
+priv fn say(what: str) needs { Sys } {
+    let line = "blood-http: ${what}\n"
+    let at = pages(line.len() + 64)
+    if at == 0 { return }
+    let _ = Sys.put(at, line, line.len())
+    let _ = Sys.sc(1, 2, at, line.len(), 0, 0, 0)
+    let _ = Sys.sc(11, at, line.len() + 64, 0, 0, 0, 0)
+}
+
+/// Opens a listening socket, or says why it can't. Every worker has its own; the kernel spreads
+/// connections over them.
+@overflow(wrap)
+priv fn listen(address: str, port: u16, scratch: u64) -> Option<u64> needs { Sys } {
+    let six = address == "::"
+    let ip: u32 = 0
+    if !six {
+        let .Some(x) = ipv4(address) else { say("'${address}' is not an address to listen on"); return .None }
+        ip = x
+    }
+    let fd = Sys.sc(41, if six { 10 } else { 2 }, 0x80001, 0, 0, 0, 0)
+    if fd < 0 { say("can't open a socket for port ${port}"); return .None }
+    let f = fd.to_u64()
+    w32(scratch, 1)
+    // SO_REUSEADDR, SO_REUSEPORT, and TCP_NODELAY for the sockets it accepts to inherit.
+    let _ = Sys.sc(54, f, 1, 2, scratch, 4, 0)
+    let _ = Sys.sc(54, f, 1, 15, scratch, 4, 0)
+    let _ = Sys.sc(54, f, 6, 1, scratch, 4, 0)
+    for i in 0..4 { w64(scratch + 8 + i * 8, 0) }
+    let net = ((port.to_u64() >> 8) | ((port.to_u64() & 0xff) << 8)) << 16
+    if six {
+        // IPV6_V6ONLY off.
+        w32(scratch, 0)
+        let _ = Sys.sc(54, f, 41, 26, scratch, 4, 0)
+        w64(scratch + 8, 10 | net)
+    } else {
+        w64(scratch + 8, 2 | net | (ip.to_u64() << 32))
+    }
+    if Sys.sc(49, f, scratch + 8, if six { 28 } else { 16 }, 0, 0, 0) < 0 || Sys.sc(50, f, 65_535, 0, 0, 0, 0) < 0 {
+        say("can't listen on port ${port}: it is in use, or this user may not")
+        let _ = Sys.sc(3, f, 0, 0, 0, 0, 0)
+        return .None
+    }
+    .Some(f)
+}
+
+/// The four bytes of an IPv4 address, first one lowest.
+@overflow(wrap)
+priv fn ipv4(text: [u8]) -> Option<u32> {
+    let ip: u32 = 0
+    let part: u32 = 256
+    let n: u32 = 0
+    for c in text {
+        if c == '.' {
+            if part > 255 || n == 3 { return .None }
+            ip = ip | (part << (n * 8))
+            n += 1
+            part = 256
+        } else if c >= '0' && c <= '9' {
+            part = (if part == 256 { 0 } else { part * 10 }) + (c - '0').to_u32()
+            if part > 255 { return .None }
+        } else { return .None }
+    }
+    if part > 255 || n != 3 { return .None }
+    .Some(ip | (part << 24))
+}
+
+/// Raises the descriptor limit as far as it goes and returns it.
+@overflow(wrap)
+priv fn raise_files(scratch: u64) -> u64 needs { Sys } {
+    if Sys.sc(302, 0, 7, 0, scratch, 0, 0) < 0 { return 1024 }
+    let hard = r64(scratch + 8)
+    w64(scratch, hard)
+    let _ = Sys.sc(302, 0, 7, scratch, 0, 0, 0)
+    hard
+}
+
+/// CPUs this cgroup's quota is worth, rounded up, or `most` without one.
+priv fn quota(most: u64) -> u64 needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("/sys/fs/cgroup/cpu.max") catch { _ => return most }
+    let text = raw.view_of()
+    let gap: u64 = 0
+    while gap < text.len() && text[gap] != ' ' { gap += 1 }
+    let end = gap + 1
+    while end < text.len() && text[end] != '\n' { end += 1 }
+    if end > text.len() { return most }
+    let us = whole_of(text[0..gap])
+    let per = whole_of(text[gap + 1..end])
+    if us == std.u64.MAX || per == std.u64.MAX || per == 0 { return most }
+    std.num.max(1, std.num.min(most, (us + per - 1) / per))
+}
+
+/// What every worker of a server is started with.
+priv struct Plan {
+    settings: Settings
+    /// Kept in memory: a worker must be replaceable whatever has become of the files.
+    pem: Pem
+    cpus: Vec<u64>
+    slots: u64
+    listeners: Vec<u64>
+    tls_listeners: Vec<u64>
+    stats: u64
+    router: Option<http.Router>
+}
+
+priv struct Pem { chain: Vec<u8>, key: Vec<u8> }
+
+/// The certificate and key the settings name, if they can be used.
+priv fn read_pair(s: Settings) -> Option<Pem> needs { std.sys.Fs } {
+    let chain = std.sys.Fs.read(s.cert) catch { _ => return .None }
+    let key = std.sys.Fs.read(s.key) catch { _ => return .None }
+    let .Some(server) = tls_server(chain, key) else { return .None }
+    server.close()
+    .Some(Pem { chain, key })
+}
+
+priv struct Child { pid: u64, seat: u64, old: bool, born: u64 }
+
+/// Seconds a worker must last for its successor to start without a pause.
+priv const SOUND_NS: u64 = 1_000_000_000
+
+@overflow(wrap)
+priv fn supervise(wanted: Settings, move router: Option<http.Router>) -> u8 needs { Raw, Sys, std.sys.Fs } {
+    let settings = wanted.clone()
+    settings.check() catch { BadSettings { why } => { say(why); return 1 } }
+    let scratch = pages(4096)
+    let files = raise_files(scratch)
+    // The signals below are waited for, not handled. Workers inherit that, and only the supervisor acts.
+    let signals = (1u64 << 0) | (1u64 << 1) | (1u64 << 14) | (1u64 << 16)
+    let set = scratch + 2048
+    w64(set, signals)
+    let _ = Sys.sc(14, 0, set, 0, 8, 0, 0)
+
+    let cpus: Vec<u64> = []
+    let mask_bytes = Sys.sc(204, 0, 1024, scratch + 1024, 0, 0, 0)
+    if mask_bytes > 0 {
+        for cpu in 0..mask_bytes.to_u64() * 8 {
+            if r64(scratch + 1024 + (cpu >> 6) * 8) >> (cpu & 63) & 1 != 0 { cpus.push(cpu) }
+        }
+    }
+    let n = if settings.workers > 0 { settings.workers } else { std.num.min(MOST_WORKERS, quota(std.num.max(1, cpus.len()))) }
+    settings.workers = n
+    if n != cpus.len() || !settings.pin { cpus.clear() }
+    // The hash spreads connections unevenly: leave each worker slack, down to a small limit.
+    let share = if settings.connections > 0 { settings.connections } else { std.num.max(FLEET / n, 24_576) }
+    let slots = std.num.min(share, std.num.min(files, MOST_SLOTS))
+
+    let pem = Pem { chain: [], key: [] }
+    if settings.tls_port != 0 {
+        match read_pair(settings) {
+            .Some(pair) => pem = pair
+            .None => { say("can't use the certificate '${settings.cert}' with the key '${settings.key}'"); return 1 }
+        }
+    }
+    let plan = Plan { settings, pem, cpus, slots, listeners: [], tls_listeners: [], stats: shared_pages(n * S_BYTES), router }
+    if plan.stats == 0 { say("out of memory"); return 1 }
+    for _ in 0..n {
+        if plan.settings.port != 0 {
+            let .Some(f) = listen(plan.settings.address, plan.settings.port, scratch) else { return 1 }
+            plan.listeners.push(f)
+        }
+        if plan.settings.tls_port != 0 {
+            let .Some(f) = listen(plan.settings.address, plan.settings.tls_port, scratch) else { return 1 }
+            plan.tls_listeners.push(f)
+        }
+    }
+
+    // Closing the write end of this pipe tells a generation of workers to finish.
+    let (stop, hold) = pipe(scratch)
+    let children: Vec<Child> = []
+    for seat in 0..n { if !start(plan, seat, stop, hold, mut children) { return 1 } }
+    let vacant: Vec<Child> = []
+    let stopping = false
+    let deadline = std.u64.MAX
+    let sound = false
+    while true {
+        let now = std.perf.now_ns()
+        let until = deadline
+        for v in vacant { until = std.num.min(until, v.born) }
+        let signal: i64 = -1
+        if until == std.u64.MAX {
+            signal = Sys.sc(128, set, 0, 0, 8, 0, 0)
+        } else {
+            let left = if until > now { until - now } else { 0 }
+            w64(scratch + 64, left / 1_000_000_000)
+            w64(scratch + 72, left % 1_000_000_000)
+            signal = Sys.sc(128, set, 0, scratch + 64, 8, 0, 0)
+        }
+        now = std.perf.now_ns()
+        if signal == 15 || signal == 2 {
+            if stopping { end_children(children, false) }
+            else {
+                say("stopping")
+                stopping = true
+                deadline = now + plan.settings.grace_ms.to_u64() * 1_000_000
+                let _ = Sys.sc(3, hold, 0, 0, 0, 0, 0)
+                vacant.clear()
+            }
+        } else if signal == 1 && !stopping {
+            let good = plan.settings.tls_port == 0 || (match read_pair(plan.settings) {
+                .Some(pair) => { plan.pem = pair; true }
+                .None => false
+            })
+            if good {
+                say("starting new workers")
+                // Workers still left from an earlier reload have had their time.
+                end_children(children, true)
+                let _ = Sys.sc(3, hold, 0, 0, 0, 0, 0)
+                let _ = Sys.sc(3, stop, 0, 0, 0, 0, 0)
+                for i in 0..children.len() { children[i].old = true }
+                vacant.clear()
+                let (s, h) = pipe(scratch)
+                stop = s
+                hold = h
+                for seat in 0..n { if !start(plan, seat, stop, hold, mut children) { vacant.push(Child { pid: 0, seat, old: false, born: now + SOUND_NS }) } }
+                deadline = now + plan.settings.grace_ms.to_u64() * 1_000_000
+            } else {
+                say("the new certificate or key can't be used; keeping the old one")
+            }
+        }
+        while true {
+            let pid = Sys.sc(61, std.u64.MAX, scratch + 128, 1, 0, 0, 0)
+            if pid <= 0 { break }
+            let status = r32(scratch + 128)
+            let i: u64 = 0
+            while i < children.len() && children[i].pid != pid.to_u64() { i += 1 }
+            if i == children.len() { continue }
+            let gone = children.swap_remove(i) catch { std.NotFound { .. } => continue }
+            if stopping || gone.old { continue }
+            // It couldn't be there for its counter of open connections.
+            w64(plan.stats + gone.seat * S_BYTES + S_LIVE, 0)
+            let lasted = now - gone.born >= SOUND_NS
+            if lasted { sound = true }
+            let how = if status & 0x7f != 0 { "signal ${status & 0x7f}" } else { "exit code ${status >> 8 & 0xff}" }
+            if !sound && status == 4 << 8 {
+                say("this kernel has no io_uring for it: Linux 6.1 or later, not blocked by seccomp, and enough locked memory")
+                end_children(children, false)
+                return 1
+            }
+            say("worker ${gone.seat} ended with ${how}; replacing it")
+            vacant.push(Child { pid: 0, seat: gone.seat, old: false, born: if lasted { now } else { now + SOUND_NS } })
+        }
+        let i: u64 = 0
+        while i < vacant.len() {
+            if vacant[i].born > now { i += 1; continue }
+            let v = vacant.swap_remove(i) catch { std.NotFound { .. } => break }
+            if !start(plan, v.seat, stop, hold, mut children) { vacant.push(Child { pid: 0, seat: v.seat, old: false, born: now + SOUND_NS }) ; break }
+        }
+        if deadline <= now {
+            end_children(children, !stopping)
+            deadline = std.u64.MAX
+        }
+        if stopping && children.is_empty() { return 0 }
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn pipe(scratch: u64) -> (u64, u64) needs { Sys } {
+    let _ = Sys.sc(293, scratch + 256, 0x80000, 0, 0, 0, 0)
+    (r32(scratch + 256).to_u64(), r32(scratch + 260).to_u64())
+}
+
+/// Ends workers at once: all of them, or those an earlier reload left finishing.
+priv fn end_children(children: Vec<Child>, only_old: bool) needs { Sys } {
+    for c in children { if c.old || !only_old { let _ = Sys.sc(62, c.pid, 9, 0, 0, 0, 0) } }
+}
+
+priv fn start(plan: Plan, seat: u64, stop: u64, hold: u64, mut children: Vec<Child>) -> bool needs { Raw, Sys, std.sys.Fs } {
+    let pid = Sys.fork()
+    if pid == 0 {
+        let _ = Sys.sc(3, hold, 0, 0, 0, 0, 0)
+        work(plan, seat, stop)
+        Sys.exit(0)
+    }
+    if pid < 0 { say("can't start a worker"); return false }
+    children.push(Child { pid: pid.to_u64(), seat, old: false, born: std.perf.now_ns() })
+    true
+}
+
+/// The life of a worker process.
+@overflow(wrap)
+priv fn work(plan: Plan, seat: u64, stop: u64) needs { Raw, Sys, std.sys.Fs } {
+    // Leave with the supervisor, whatever ends it.
+    let _ = Sys.sc(157, 1, 9, 0, 0, 0, 0)
+    // The others' sockets are the supervisor's to keep open, not this worker's.
+    for i in 0..plan.listeners.len() { if i != seat { let _ = Sys.sc(3, plan.listeners[i], 0, 0, 0, 0, 0) } }
+    for i in 0..plan.tls_listeners.len() { if i != seat { let _ = Sys.sc(3, plan.tls_listeners[i], 0, 0, 0, 0, 0) } }
+    if !plan.cpus.is_empty() {
+        let mask = pages(4096)
+        let cpu = plan.cpus[seat]
+        w64(mask + (cpu >> 6) * 8, 1u64 << (cpu & 63))
+        let _ = Sys.sc(203, 0, 1024, mask, 0, 0, 0)
+    }
+    let slots = plan.slots
+    let ring = match Ring.open(slots) {
+        .Some(r) => r
+        .None => { Sys.exit(4); return }
+    }
+    let server: Option<bh.tls.TlsServer> = .None
+    if plan.settings.tls_port != 0 {
+        let old = std.mem.replace<Option<bh.tls.TlsServer>>(mut server, tls_server(plan.pem.chain, plan.pem.key))
+        match move old { .Some(s) => s.close(), .None => {} }
+        if server is .None { Sys.exit(3) }
+    }
+    let settings = plan.settings.clone()
+    let w = Worker {
+        ring
+        slots
+        conns: pages(slots * C_BYTES)
+        since: pages(slots * 4)
+        listener: if plan.listeners.is_empty() { 0 } else { plan.listeners[seat] }
+        tls_listener: if plan.tls_listeners.is_empty() { 0 } else { plan.tls_listeners[seat] }
+        free: pages(4096)
+        small: pages(SMALL_BYTES + 4096)
+        small_prev: pages(SMALL_BYTES + 4096)
+        again: pages(slots * 8)
+        req: Req { max_body: settings.max_body }
+        timers: Timers.new(slots)
+        tls: TlsHost.new(move server, slots)
+        second: std.u64.MAX
+        held_max: settings.max_body * 2 + 65_536
+        settings
+        stats: plan.stats + seat * S_BYTES
+        all_stats: plan.stats
+        date: std.bytes.Bytes.new()
+        heads: pages(8192)
+        router: plan.router.clone()
+        request: http.Request.from_wire(http.WireRequest { head: NO_HEAD, body: NO_SPAN }, std.bytes.Bytes.new())
+        wire: std.bytes.Bytes.new()
+    }
+    w.run(stop)
+    let Worker { tls: secure, .. } = w
+    secure.end()
+}
+
+priv const NO_SPAN: std.bytes.Span = std.bytes.Span { off: 0, len: 0 }
+priv const NO_HEAD: http.RequestHead = http.RequestHead {
+    method: .Get, target: NO_SPAN, path_len: 0, minor: 1, headers: NO_SPAN, header_count: 0, content_length: 0, chunked: false, keep_alive: true
+}

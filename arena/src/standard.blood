@@ -1,0 +1,125 @@
+/// The standard entry: an ordinary `http.App`.
+namespace arena.standard
+
+/// What the handlers keep: the dataset, and a document to parse into.
+struct State { data: arena.Dataset, doc: bh.Json }
+
+fn keep() -> std.sync.Shared<std.sync.Mutex<State>> needs { std.sys.Fs, bh.Sys } {
+    std.sync.Shared.new_mutex<State>(State { data: arena.Dataset.load(), doc: bh.Json.new(2_097_152 + 64) })
+}
+
+layer Arena: http.App needs { std.sys.Fs, bh.Sys } {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = keep()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/baseline11", 0)?
+        b.add(.Post, "/baseline11", 1)?
+        b.add(.Get, "/delay/{ms}", 2)?
+        b.add(.Post, "/json", 3)?
+        b.add(.Get, "/json/{count}", 4)?
+        b.add(.Post, "/echo", 5)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            0 => number(sum(req.query()))
+            1 => match arena.whole(trim(req.body_bytes())) {
+                .Some(x) => number(sum(req.query()) + x)
+                .None => http.Response.status(400)
+            }
+            2 => match arena.whole(param(req)) {
+                .Some(ms) if ms >= 0 && ms <= 86_400_000 => {
+                    if ms > 0 { bh.delay(mut req, ms.to_u32()) }
+                    number(ms)
+                }
+                _ => http.Response.status(400)
+            }
+            3 => match query(req.query(), 'k') {
+                .Some(k) if k >= 0 => {
+                    let text = req.body_bytes()
+                    std.sync.Shared.with_mutex(state, { mut s =>
+                        if s.doc.read(text) {
+                            arena.reorder(mut s.doc, k.to_u64())
+                            let out: Vec<u8> = Vec.with_capacity(0)
+                            out.resize_u8(s.doc.bound(text.len()) + 64, 0)
+                            let at = bh.Sys.get(mut out.slice_mut(0, 0), 0, 0)
+                            json(out, s.doc.write(0, at) - at)
+                        } else { http.Response.status(400) }
+                    })
+                }
+                _ => http.Response.status(400)
+            }
+            4 => match arena.whole(param(req)) {
+                .Some(count) if count >= 0 => {
+                    let m = query(req.query(), 'm') ?? 1
+                    std.sync.Shared.with_mutex(state, { mut s =>
+                        let out: Vec<u8> = Vec.with_capacity(0)
+                        out.resize_u8(s.data.bound, 0)
+                        let at = bh.Sys.get(mut out.slice_mut(0, 0), 0, 0)
+                        json(out, s.data.write(count.to_u64(), m, at) - at)
+                    })
+                }
+                _ => http.Response.status(400)
+            }
+            _ => http.Response.bytes(200, req.body_bytes().to_vec())
+        }
+    }
+}
+
+fn number(x: i64) -> http.Response { http.Response.text(200, "${x}").with_content_type("text/plain") }
+
+fn json(move out: Vec<u8>, n: u64) -> http.Response {
+    out.truncate(n)
+    http.Response.bytes(200, out).with_content_type("application/json")
+}
+
+/// The bytes the route's parameter matched.
+fn param(req: http.Request) -> [u8] from { req } {
+    let at = req.params[0].off.to_u64()
+    req.rx.view_range(at, at + req.params[0].len.to_u64())
+}
+
+fn trim(text: [u8]) -> [u8] from { text } {
+    let a: u64 = 0
+    let b = text.len()
+    while a < b && text[a] <= ' ' { a += 1 }
+    while b > a && text[b - 1] <= ' ' { b -= 1 }
+    text[a..b]
+}
+
+/// The sum of the query's whole-number parameters.
+fn sum(query: [u8]) -> i64 {
+    let total: i64 = 0
+    let i: u64 = 0
+    while i < query.len() {
+        while i < query.len() && query[i] != '=' && query[i] != '&' { i += 1 }
+        if i < query.len() && query[i] == '=' {
+            let v = i + 1
+            i = v
+            while i < query.len() && query[i] != '&' { i += 1 }
+            if arena.whole(query[v..i]) is .Some(x) { total += x }
+        }
+        i += 1
+    }
+    total
+}
+
+/// The whole number the query gives for a one-letter key.
+fn query(text: [u8], key: u8) -> Option<i64> {
+    let i: u64 = 0
+    while i < text.len() {
+        let s = i
+        while i < text.len() && text[i] != '&' { i += 1 }
+        if i - s > 2 && text[s] == key && text[s + 1] == '=' { return arena.whole(text[s + 2..i]) }
+        i += 1
+    }
+    .None
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bh.Sys, Arena } {
+        let settings = arena.settings().from_env() catch { bh.BadSettings { why } => { std.sys.Stdio.eprintln(why); return 1 } }
+        bh.serve(settings)
+    }
+}

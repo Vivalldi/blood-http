@@ -1,5 +1,5 @@
-/// A JSON document model: parse a body into a tree of nodes that owns its strings, reorder its
-/// arrays, and serialize the tree. Nothing in the output is copied from the request's text.
+/// A JSON document of any shape: parse a body into a tree of nodes that owns its strings, change it,
+/// and serialize the tree. Nothing in the output is copied from the request's text.
 ///
 /// A node is 16 bytes: `tag | count << 8`, then a payload.
 ///
@@ -30,7 +30,7 @@ pub struct Json {
     priv node_n: u64 = 0
     priv text: u64 = 0
     priv text_n: u64 = 0
-    /// Array entries as node numbers, in document order after any reordering.
+    /// Array entries as node numbers. Moving them moves the entries.
     priv kids: u64 = 0
     priv kid_n: u64 = 0
     /// Entries of the arrays still open.
@@ -39,10 +39,9 @@ pub struct Json {
     priv end: u64 = 0
     priv depth: u64 = 0
     priv floats: u64 = 0
-    /// Rotation for every array, or MAX to leave them alone.
-    priv turn: u64 = 0
     priv digits: std.bytes.Bytes
     priv check: std.bytes.Bytes
+    priv input: std.bytes.Bytes
 }
 
 /// Reserves room for documents of up to `max` bytes. Pages cost nothing until a document needs them.
@@ -54,11 +53,12 @@ pub fn Json.new(max: u64) -> Json needs { Sys } {
         open: pages((max + 2) * 4)
         digits: std.bytes.Bytes.zeroed(1100)
         check: std.bytes.Bytes.new()
+        input: std.bytes.Bytes.new()
     }
 }
 
 @inline(always) @overflow(wrap)
-pub fn Json.add(mut j: Json, a: u64, b: u64) needs { std.Unsafe } {
+pub fn Json.add(mut j: Json, a: u64, b: u64) needs { Sys } {
     let at = j.nodes + j.node_n * 16
     w64(at, a)
     w64(at + 8, b)
@@ -66,7 +66,7 @@ pub fn Json.add(mut j: Json, a: u64, b: u64) needs { std.Unsafe } {
 }
 
 @inline(always) @overflow(wrap)
-priv fn skip_space(a: u64) -> u64 needs { std.Unsafe } {
+priv fn skip_space(a: u64) -> u64 needs { Sys } {
     let i = a
     while true {
         let c = r8(i)
@@ -76,17 +76,16 @@ priv fn skip_space(a: u64) -> u64 needs { std.Unsafe } {
     i
 }
 
-/// Parses the document at `[p, p + n)`, rotating arrays by `turn`. The byte at `p + n` is
+/// Parses the document at `[p, p + n)`. 32 bytes past it must be readable, and the byte at `p + n` is
 /// overwritten and restored, so that no scan runs off the end.
 @overflow(wrap)
-pub fn Json.parse(mut j: Json, p: u64, n: u64, turn: u64) -> bool needs { Sys, std.Unsafe } {
+pub fn Json.parse(mut j: Json, p: u64, n: u64) -> bool needs { Sys } {
     j.node_n = 0
     j.text_n = 0
     j.kid_n = 0
     j.open_n = 0
     j.depth = 0
     j.floats = 0
-    j.turn = turn
     j.end = p + n
     if n == 0 { return false }
     let saved = r8(p + n)
@@ -109,7 +108,7 @@ pub fn Json.parse(mut j: Json, p: u64, n: u64, turn: u64) -> bool needs { Sys, s
 
 /// Parses the value at `i` and returns the address after it, or 0 if it isn't one.
 @overflow(wrap)
-pub fn Json.value(mut j: Json, i: u64) -> u64 needs { Sys, std.Unsafe } {
+pub fn Json.value(mut j: Json, i: u64) -> u64 needs { Sys } {
     let c = r8(i)
     if c == '"' { return j.string(i + 1) }
     if c == '{' { return j.object(i + 1) }
@@ -123,7 +122,7 @@ pub fn Json.value(mut j: Json, i: u64) -> u64 needs { Sys, std.Unsafe } {
 }
 
 @overflow(wrap)
-pub fn Json.object(mut j: Json, from: u64) -> u64 needs { Sys, std.Unsafe } {
+pub fn Json.object(mut j: Json, from: u64) -> u64 needs { Sys } {
     let me = j.nodes + j.node_n * 16
     j.add(OBJECT, 0)
     j.depth += 1
@@ -157,7 +156,7 @@ pub fn Json.object(mut j: Json, from: u64) -> u64 needs { Sys, std.Unsafe } {
 }
 
 @overflow(wrap)
-pub fn Json.array(mut j: Json, from: u64) -> u64 needs { Sys, std.Unsafe } {
+pub fn Json.array(mut j: Json, from: u64) -> u64 needs { Sys } {
     let me = j.nodes + j.node_n * 16
     j.add(ARRAY, 0)
     j.depth += 1
@@ -184,20 +183,7 @@ pub fn Json.array(mut j: Json, from: u64) -> u64 needs { Sys, std.Unsafe } {
     let n = j.open_n - base
     let src = j.open + base * 4
     let dst = j.kids + j.kid_n * 4
-    if j.turn == std.u64.MAX || n < 2 {
-        for x in 0..n { w32(dst + x * 4, r32(src + x * 4)) }
-    } else {
-        // Reversed, then rotated right by `turn`: entry x lands on (turn + n - 1 - x) mod n.
-        // The narrow division takes half the time.
-        let to = if j.turn < 0x1_0000_0000 { (j.turn.to_u32() % n.to_u32()).to_u64() } else { j.turn % n }
-        let x = n
-        while x > 0 {
-            x -= 1
-            w32(dst + to * 4, r32(src + x * 4))
-            to += 1
-            if to == n { to = 0 }
-        }
-    }
+    for x in 0..n { w32(dst + x * 4, r32(src + x * 4)) }
     w64(me, ARRAY | (n << 8))
     w64(me + 8, j.kid_n | (j.node_n << 32))
     j.kid_n += n
@@ -206,7 +192,7 @@ pub fn Json.array(mut j: Json, from: u64) -> u64 needs { Sys, std.Unsafe } {
 }
 
 @inline @overflow(wrap)
-priv fn hex4(a: u64) -> u32 needs { std.Unsafe } {
+priv fn hex4(a: u64) -> u32 needs { Sys } {
     let v: u32 = 0
     for x in 0..4 {
         let c = r8(a + x)
@@ -219,7 +205,7 @@ priv fn hex4(a: u64) -> u32 needs { std.Unsafe } {
 
 /// Decodes the string whose first byte is at `i` into `text`.
 @overflow(wrap)
-pub fn Json.string(mut j: Json, from: u64) -> u64 needs { std.Unsafe } {
+pub fn Json.string(mut j: Json, from: u64) -> u64 needs { Sys } {
     let i = from
     let start = j.text + j.text_n
     let o = start
@@ -316,7 +302,7 @@ priv const TENS: [f64; 23] = [
 ]
 
 @overflow(wrap)
-pub fn Json.number(mut j: Json, from: u64) -> u64 needs { Sys, std.Unsafe } {
+pub fn Json.number(mut j: Json, from: u64) -> u64 needs { Sys } {
     let neg = r8(from) == '-'
     let i = if neg { from + 1 } else { from }
     let first = i
@@ -387,7 +373,7 @@ pub fn Json.bound(j: Json, n: u64) -> u64 { n + j.floats * 32 + 64 }
 
 /// Serializes node `x` at `o` and returns the address after it.
 @overflow(wrap)
-pub fn Json.write(mut j: Json, x: u64, at: u64) -> u64 needs { Sys, std.Unsafe } {
+pub fn Json.write(mut j: Json, x: u64, at: u64) -> u64 needs { Sys } {
     let o = at
     let node = j.nodes + x * 16
     let a = r64(node)
@@ -423,7 +409,7 @@ pub fn Json.write(mut j: Json, x: u64, at: u64) -> u64 needs { Sys, std.Unsafe }
 
 /// Writes the object `x` up to but not including its closing brace.
 @overflow(wrap)
-pub fn Json.write_members(mut j: Json, x: u64, at: u64) -> u64 needs { Sys, std.Unsafe } {
+pub fn Json.write_members(mut j: Json, x: u64, at: u64) -> u64 needs { Sys } {
     let o = at
     w8(o, '{')
     o += 1
@@ -441,13 +427,13 @@ pub fn Json.write_members(mut j: Json, x: u64, at: u64) -> u64 needs { Sys, std.
 
 /// The node after `x` and everything in it.
 @inline(always) @overflow(wrap)
-pub fn Json.after(j: Json, x: u64) -> u64 needs { std.Unsafe } {
+pub fn Json.after(j: Json, x: u64) -> u64 needs { Sys } {
     let node = j.nodes + x * 16
     if r64(node) & 0xff >= ARRAY { r64(node + 8) >> 32 } else { x + 1 }
 }
 
 @inline @overflow(wrap)
-pub fn Json.write_text(j: Json, node: u64, at: u64) -> u64 needs { std.Unsafe } {
+pub fn Json.write_text(j: Json, node: u64, at: u64) -> u64 needs { Sys } {
     let a = r64(node)
     let n = a >> 8
     let s = j.text + r64(node + 8)
@@ -482,7 +468,7 @@ pub fn Json.write_text(j: Json, node: u64, at: u64) -> u64 needs { std.Unsafe } 
 
 /// The whole number member `key` of object `x`, or 0.
 @overflow(wrap)
-pub fn Json.whole(j: Json, x: u64, key: [u8]) -> u64 needs { std.Unsafe } {
+pub fn Json.whole(j: Json, x: u64, key: [u8]) -> u64 needs { Sys } {
     let count = r64(j.nodes + x * 16) >> 8
     let k = x + 1
     for _ in 0..count {
@@ -493,4 +479,45 @@ pub fn Json.whole(j: Json, x: u64, key: [u8]) -> u64 needs { std.Unsafe } {
         k = j.after(k + 1)
     }
     0
+}
+
+/// How many nodes the document has. Node 0 is its root.
+@inline(always)
+pub fn Json.size(j: Json) -> u64 { j.node_n }
+
+/// Where array `x` keeps its entries' node numbers, 4 bytes each, and how many there are; `None` if
+/// `x` isn't an array.
+@inline(always) @overflow(wrap)
+pub fn Json.entries(j: Json, x: u64) -> Option<(u64, u64)> needs { Sys } {
+    let e = j.nodes + x * 16
+    let head = r64(e)
+    if head & 0xff != ARRAY { return .None }
+    .Some((j.kids + (r64(e + 8) & 0xffff_ffff) * 4, head >> 8))
+}
+
+@inline(always)
+pub fn Json.is_object(j: Json, x: u64) -> bool needs { Sys } { r64(j.nodes + x * 16) & 0xff == OBJECT }
+
+/// Puts array `x`'s entries `[from, to)` in the opposite order.
+@inline @overflow(wrap)
+pub fn Json.reverse(mut j: Json, x: u64, from: u64, to: u64) needs { Sys } {
+    let .Some((at, _)) = j.entries(x) else { return }
+    let a = at + from * 4
+    let b = at + to * 4
+    while a + 4 < b {
+        b -= 4
+        let t = r32(a)
+        w32(a, r32(b))
+        w32(b, t)
+        a += 4
+    }
+}
+
+/// Parses `text`, wherever it is.
+pub fn Json.read(mut j: Json, text: [u8]) -> bool needs { Sys } {
+    let n = text.len()
+    if j.input.len() < n + 64 { j.input.resize(n + 64, 0) }
+    let p = addr(mut j.input)
+    let _ = Sys.put(p, text, n)
+    j.parse(p, n)
 }

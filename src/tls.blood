@@ -1,10 +1,10 @@
-/// TLS 1.3 for the :8081 listener. The protocol is Blood's own `tls` package; this file moves
+/// TLS 1.3 connections. The protocol is Blood's own `tls` package, in `src/tls`; this file moves
 /// bytes between it, the ring and the HTTP engine.
 namespace bh
 
 pub enum TlsState {
     Gone
-    Shaking { hs: tls.ServerHandshake }
+    Shaking { hs: bh.tls.ServerHandshake }
     Open
 }
 
@@ -12,7 +12,7 @@ pub enum TlsState {
 pub struct TlsConn {
     priv state: TlsState = .Gone
     /// The one session of an `Open` connection.
-    priv session: Vec<tls.Session>
+    priv session: Vec<bh.tls.Session>
     /// Ciphertext whose record isn't complete.
     priv rx: std.bytes.Bytes
     /// Handshake flights, alerts and key updates that still have to leave, in sequence.
@@ -25,7 +25,7 @@ priv const SEALED_MAX: u64 = 16_383
 priv const STAGE_BYTES: u64 = 65_536 + 16_384
 
 pub struct TlsHost {
-    priv server: Option<tls.TlsServer>
+    priv server: Option<bh.tls.TlsServer>
     priv conns: Vec<TlsConn> = []
     /// Entry of `conns` by connection slot, and the entries nobody uses.
     priv index: u64
@@ -42,12 +42,10 @@ pub struct TlsHost {
     priv scratch: u64
 }
 
-/// The identity mounted at /certs, or `None` when there is none to serve.
-priv fn tls_server() -> Option<tls.TlsServer> needs { std.sys.Fs } {
-    let chain = std.sys.Fs.read("/certs/server.crt") catch { _ => return .None }
-    let key = std.sys.Fs.read("/certs/server.key") catch { _ => return .None }
-    let id = tls.ServerIdentity.from_pem(chain, key, []) catch { _ => return .None }
-    let server = tls.TlsServer.from_config(tls.ServerConfig {
+/// A server for the certificate chain and key in these PEM files, or `None` if they don't make one.
+priv fn tls_server(chain: [u8], secret: [u8]) -> Option<bh.tls.TlsServer> {
+    let id = bh.tls.ServerIdentity.from_pem(chain, secret, []) catch { _ => return .None }
+    let server = bh.tls.TlsServer.from_config(bh.tls.ServerConfig {
         identities: [id]
         fallback: .Some(0)
         alpn: ["http/1.1"]
@@ -56,7 +54,7 @@ priv fn tls_server() -> Option<tls.TlsServer> needs { std.sys.Fs } {
 }
 
 /// Without a server the listener isn't opened and the buffers stay empty.
-pub fn TlsHost.new(move server: Option<tls.TlsServer>, slots: u64) -> TlsHost needs { Sys } {
+pub fn TlsHost.new(move server: Option<bh.tls.TlsServer>, slots: u64) -> TlsHost needs { Sys } {
     let on = server is .Some(_)
     let room = if on { SEALED_BYTES } else { 0 }
     TlsHost {
@@ -71,21 +69,13 @@ pub fn TlsHost.new(move server: Option<tls.TlsServer>, slots: u64) -> TlsHost ne
     }
 }
 
-/// Address of a buffer's first byte.
 @inline(always)
-priv fn addr(mut b: std.bytes.Bytes) -> u64 needs { Sys } { Sys.get(mut b.slice_mut(0, 0), 0, 0) }
+pub fn TlsHost.at(t: TlsHost, slot: u64) -> u64 needs { Sys } { r32(t.index + slot * 4).to_u64() }
 
-@inline(always) @overflow(wrap)
-priv fn append(mut b: std.bytes.Bytes, p: u64, n: u64) needs { Sys } {
-    let at = b.len()
-    b.resize(at + n, 0)
-    let _ = Sys.get(mut b.slice_mut(at, at + n), p, n)
-}
+/// Whether the connection is still in its handshake.
+pub fn TlsHost.shaking(t: TlsHost, slot: u64) -> bool needs { Sys } { t.conns[t.at(slot)].state is .Shaking { .. } }
 
-@inline(always)
-pub fn TlsHost.at(t: TlsHost, slot: u64) -> u64 needs { std.Unsafe } { r32(t.index + slot * 4).to_u64() }
-
-pub fn TlsHost.open(mut t: TlsHost, slot: u64) needs { Sys, std.Unsafe } {
+pub fn TlsHost.open(mut t: TlsHost, slot: u64) needs { Sys } {
     // Fresh random bytes from the kernel for every handshake.
     let seed: [u8; 32] = [0; 32]
     if Sys.sc(318, t.scratch, 32, 0, 0, 0, 0) != 32 { Sys.exit(5) }
@@ -104,7 +94,7 @@ pub fn TlsHost.open(mut t: TlsHost, slot: u64) needs { Sys, std.Unsafe } {
         }
         .None => {
             w32(t.index + slot * 4, t.conns.len().to_u32())
-            t.conns.push(TlsConn { state, session: Vec.new_linear<tls.Session>(), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() })
+            t.conns.push(TlsConn { state, session: Vec.new_linear<bh.tls.Session>(), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() })
         }
     }
 }
@@ -122,7 +112,7 @@ pub fn TlsState.end(move s: TlsState) {
     }
 }
 
-pub fn TlsHost.close(mut t: TlsHost, slot: u64) needs { std.Unsafe } {
+pub fn TlsHost.close(mut t: TlsHost, slot: u64) needs { Sys } {
     let i = t.at(slot)
     let old = std.mem.replace<TlsState>(mut t.conns[i].state, TlsState.Gone)
     old.end()
@@ -140,7 +130,7 @@ pub fn TlsHost.end(move t: TlsHost) {
     conns.drain_with(|move c: TlsConn| {
         let TlsConn { state, session, .. } = c
         state.end()
-        session.drain_with(|move s: tls.Session| { s.abort() })
+        session.drain_with(|move s: bh.tls.Session| { s.abort() })
     })
     match move server { .Some(s) => s.close(), .None => {} }
 }
@@ -154,12 +144,12 @@ pub fn TlsHost.flip(mut t: TlsHost) {
 /// Seals the `n` bytes of output the handlers wrote, behind whatever the protocol itself still has
 /// to say, and sends the records.
 @overflow(wrap)
-pub fn Worker.seal_out(mut w: Worker, slot: u64, n: u64) needs { Sys, std.Unsafe } {
+pub fn Worker.seal_out(mut w: Worker, slot: u64, n: u64) needs { Sys } {
     let i = w.tls.at(slot)
     let c = w.conn(slot)
     let f = r32(c + C_FLAGS)
     let bye = f & CLOSING != 0 && f & WAITING == 0
-    let most = w.tls.conns[i].tx.len() + tls.sealed_len(n) + 64
+    let most = w.tls.conns[i].tx.len() + bh.tls.sealed_len(n) + 64
     let start = w.tls.sealed.len()
     if w.out_buf == 0 && most <= SEALED_MAX && start + most + 16 <= SEALED_BYTES {
         w.tls.conns[i].seal(w.tls.stage.view_range(0, n), bye, mut w.tls.sealed)
@@ -203,7 +193,7 @@ pub fn TlsConn.seal(mut t: TlsConn, plain: [u8], bye: bool, mut out: std.bytes.B
 }
 
 /// Sends pending protocol records on their own, as soon as the connection may send.
-pub fn Worker.tls_flush(mut w: Worker, slot: u64) needs { Sys, std.Unsafe } {
+pub fn Worker.tls_flush(mut w: Worker, slot: u64) needs { Sys } {
     if w.tls.conns[w.tls.at(slot)].tx.is_empty() { return }
     let c = w.conn(slot)
     if r32(c + C_FLAGS) & SENDING != 0 { return }
@@ -214,7 +204,7 @@ pub fn Worker.tls_flush(mut w: Worker, slot: u64) needs { Sys, std.Unsafe } {
 
 /// Ciphertext from the socket.
 @overflow(wrap)
-pub fn Worker.tls_input(mut w: Worker, slot: u64, p: u64, n: u64) needs { Sys, std.Unsafe } {
+pub fn Worker.tls_input(mut w: Worker, slot: u64, p: u64, n: u64) needs { Raw, Sys } {
     let c = w.conn(slot)
     if r32(c + C_FLAGS) & CLOSING != 0 { return }
     let i = w.tls.at(slot)
@@ -256,7 +246,7 @@ pub fn TlsConn.read(mut t: TlsConn, mut plain: std.bytes.Bytes) -> bool {
 }
 
 /// Closes a connection whose TLS is over, after the responses it still owes.
-pub fn Worker.tls_end(mut w: Worker, slot: u64) needs { Sys, std.Unsafe } {
+pub fn Worker.tls_end(mut w: Worker, slot: u64) needs { Sys } {
     let c = w.conn(slot)
     let f = r32(c + C_FLAGS)
     if f & (BUSY | CLOSING) != 0 { return }

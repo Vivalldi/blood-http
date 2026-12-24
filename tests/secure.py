@@ -45,7 +45,7 @@ async def main():
             p=await asyncio.create_subprocess_exec('curl','-sk','--tls13-ciphers',suite,'https://localhost:8081/baseline11?a=1&b=2',stdout=-1); o,_=await p.communicate(); ck(suite,o==b'3',o)
     p=await asyncio.create_subprocess_exec('curl','-sk','--curves','P-256','https://localhost:8081/baseline11?a=1&b=2',stdout=-1); o,_=await p.communicate(); ck('p256',o==b'3',o)
     # client key updates
-    p=await asyncio.create_subprocess_shell("(printf 'K\\n'; sleep .3; printf 'GET /baseline11?a=1&b=5 HTTP/1.1\\r\\nHost: a\\r\\nConnection: close\\r\\n\\r\\n'; sleep .5) | openssl s_client -connect localhost:8081 2>/dev/null | tr -d '\\r\\n' | grep -c 'close6'",stdout=-1); o,_=await p.communicate(); ck('key update',o.strip()==b'1',o)
+    p=await asyncio.create_subprocess_shell("(printf 'K\\n'; sleep .3; printf 'GET /baseline11?a=1&b=5 HTTP/1.1\\r\\nHost: a\\r\\nConnection: close\\r\\n\\r\\n'; sleep .5) | openssl s_client -connect localhost:8081 2>/dev/null | grep -c '^6'",stdout=-1); o,_=await p.communicate(); ck('key update',o.strip()==b'1',o)
     print('failures',bad)
 import sys
 asyncio.run(main()); sys.exit(bad>0)

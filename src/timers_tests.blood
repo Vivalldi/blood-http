@@ -1,7 +1,7 @@
 namespace bh
 
 test "delays end in order of their deadlines" {
-    provide { Sys, std.Unsafe } {
+    provide { Sys } {
         let t = Timers.new(512)
         let seed: u64 = 7
         for i in 0..500 {

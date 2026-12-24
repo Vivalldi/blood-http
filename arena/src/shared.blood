@@ -1,0 +1,86 @@
+/// What both entries do with JSON. The documents are `bh.Json`'s.
+namespace arena
+
+/// The engine's settings, which both entries share: the defaults, HTTPS on 8081 with the mounted
+/// certificate, and room for the largest echo and JSON bodies HttpArena sends.
+pub fn settings() -> bh.Settings {
+    bh.Settings { tls_port: 8081, cert: "/certs/server.crt", key: "/certs/server.key", max_body: 2_097_152 }
+}
+
+/// The dataset: its document, and where each item's object is in it.
+pub struct Dataset {
+    priv json: bh.Json
+    priv items: Vec<Item>
+    /// Bytes that hold any response.
+    pub bound: u64 = 0
+}
+
+@derive(Copy)
+priv struct Item { node: u64, amount: u64 }
+
+/// Reads a JSON array of items. Values stay values: each request serializes what it returns.
+pub fn Dataset.load() -> Dataset needs { std.sys.Fs, bh.Sys } {
+    let text = std.sys.Fs.read("/data/dataset.json") catch { _ => [] }
+    let n = text.len()
+    let d = Dataset { json: bh.Json.new(n + 64), items: [] }
+    if n == 0 || !d.json.read(text) { return d }
+    let .Some((at, count)) = d.json.entries(0) else { return d }
+    for i in 0..count {
+        let x = bh.r32(at + i * 4).to_u64()
+        if !d.json.is_object(x) { return d }
+        d.items.push(Item { node: x, amount: d.json.whole(x, "price") * d.json.whole(x, "quantity") })
+    }
+    d.bound = d.json.bound(n) + count * 32 + 128
+    d
+}
+
+/// Writes the first `wanted` items, each with `total = price * quantity * m`, and returns the end.
+@overflow(wrap)
+pub fn Dataset.write(mut d: Dataset, wanted: u64, m: i64, at: u64) -> u64 needs { bh.Sys } {
+    let count = std.num.min(wanted, d.items.len())
+    let _ = bh.Sys.put(at, "{\"items\":[", 10)
+    let o = at + 10
+    for i in 0..count {
+        if i > 0 { bh.w8(o, ','); o += 1 }
+        let item = d.items[i]
+        o = d.json.write_members(item.node, o)
+        let _ = bh.Sys.put(o, ",\"total\":", 9)
+        o = bh.put_i64(o + 9, item.amount.to_i64() * m)
+        bh.w8(o, '}')
+        o += 1
+    }
+    let _ = bh.Sys.put(o, "],\"count\":", 10)
+    o = bh.put_u64(o + 10, count)
+    bh.w8(o, '}')
+    o + 1
+}
+
+/// Reverses every array of the document, then rotates it right by `k`.
+@inline @overflow(wrap)
+pub fn reorder(mut j: bh.Json, k: u64) needs { bh.Sys } {
+    for x in 0..j.size() {
+        let .Some((_, n)) = j.entries(x) else { continue }
+        if n < 2 { continue }
+        // The narrow division takes half the time.
+        let turn = if k < 0x1_0000_0000 { (k.to_u32() % n.to_u32()).to_u64() } else { k % n }
+        // Reversing the two parts where they are comes to the same as reversing all and rotating.
+        j.reverse(x, 0, turn)
+        j.reverse(x, turn, n)
+    }
+}
+
+/// A whole number, or `None`.
+@inline @overflow(wrap)
+pub fn whole(text: [u8]) -> Option<i64> {
+    let neg = text.len() > 0 && text[0] == '-'
+    let i: u64 = if neg { 1 } else { 0 }
+    if i == text.len() || text.len() - i > 19 { return .None }
+    let x: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        if c < '0' || c > '9' { return .None }
+        x = x * 10 + (c - '0').to_u64()
+        i += 1
+    }
+    .Some(if neg { (0u64 - x).to_i64() } else { x.to_i64() })
+}

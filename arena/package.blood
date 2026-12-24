@@ -1,0 +1,13 @@
+/// The HttpArena entries: `arena.standard` answers through `http.App`, `arena.tuned` through the
+/// engine's own handler interface.
+Package {
+    name: "arena"
+    src: "src"
+    // The JSON handlers and the raw ones work on memory by address, through the engine's own `Sys`.
+    // An `http.App` that doesn't needs no `ffi` here.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bh", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
