@@ -1,4 +1,4 @@
-/// What both entries do with JSON. The documents are `bh.Json`'s.
+/// What both entries share: settings, and the JSON the two endpoints answer with.
 namespace arena
 
 /// The engine's settings, which both entries share: the defaults, HTTPS on 8081 with the mounted
@@ -7,66 +7,78 @@ pub fn settings() -> bh.Settings {
     bh.Settings { tls_port: 8081, cert: "/certs/server.crt", key: "/certs/server.key", max_body: 2_097_152 }
 }
 
-/// The dataset: its document, and where each item's object is in it.
-pub struct Dataset {
-    priv json: bh.Json
+/// What a worker keeps: the dataset, a document to parse into, and room to write one.
+pub struct State {
+    priv data: bh.Json
     priv items: Vec<Item>
-    /// Bytes that hold any response.
-    pub bound: u64 = 0
+    priv bound: u64
+    priv doc: bh.Json
+    priv out: std.bytes.Bytes
 }
 
 @derive(Copy)
 priv struct Item { node: u64, amount: u64 }
 
-/// Reads a JSON array of items. Values stay values: each request serializes what it returns.
-pub fn Dataset.load() -> Dataset needs { std.sys.Fs, bh.Sys } {
+/// Reads the dataset. Its values stay values: each request serializes what it returns.
+pub fn State.load() -> State needs { std.sys.Fs } {
     let text = std.sys.Fs.read("/data/dataset.json") catch { _ => [] }
-    let n = text.len()
-    let d = Dataset { json: bh.Json.new(n + 64), items: [] }
-    if n == 0 || !d.json.read(text) { return d }
-    let .Some((at, count)) = d.json.entries(0) else { return d }
+    let s = State { data: bh.Json.new(), items: [], bound: 0, doc: bh.Json.new(), out: std.bytes.Bytes.new() }
+    if !s.data.read(text) { return s }
+    let .Some(count) = s.data.entries(0) else { return s }
     for i in 0..count {
-        let x = bh.r32(at + i * 4).to_u64()
-        if !d.json.is_object(x) { return d }
-        d.items.push(Item { node: x, amount: d.json.whole(x, "price") * d.json.whole(x, "quantity") })
+        let x = s.data.entry(0, i)
+        if !s.data.is_object(x) { return s }
+        s.items.push(Item { node: x, amount: s.data.whole(x, "price") * s.data.whole(x, "quantity") })
     }
-    d.bound = d.json.bound(n) + count * 32 + 128
-    d
+    s.bound = s.data.bound(text.len()) + count * 32 + 128
+    s
 }
 
-/// Writes the first `wanted` items, each with `total = price * quantity * m`, and returns the end.
+/// The first `wanted` items, each with `total = price * quantity * m`.
 @overflow(wrap)
-pub fn Dataset.write(mut d: Dataset, wanted: u64, m: i64, at: u64) -> u64 needs { bh.Sys } {
-    let count = std.num.min(wanted, d.items.len())
-    let _ = bh.Sys.put(at, "{\"items\":[", 10)
-    let o = at + 10
+pub fn State.list(mut s: State, wanted: u64, m: i64) -> [u8] from { s } {
+    let count = std.num.min(wanted, s.items.len())
+    if s.out.len() < s.bound + 64 { s.out.resize(s.bound + 64, 0) }
+    let o = write_items(s.data, s.items, count, m, mut s.out.slice_mut(0, s.bound + 64))
+    s.out.view_range(0, o)
+}
+
+@overflow(wrap)
+priv fn write_items(data: bh.Json, items: Vec<Item>, count: u64, m: i64, mut out: [u8]) -> u64 {
+    let o = bh.put_text(mut out, 0, "{\"items\":[")
     for i in 0..count {
-        if i > 0 { bh.w8(o, ','); o += 1 }
-        let item = d.items[i]
-        o = d.json.write_members(item.node, o)
-        let _ = bh.Sys.put(o, ",\"total\":", 9)
-        o = bh.put_i64(o + 9, item.amount.to_i64() * m)
-        bh.w8(o, '}')
+        if i > 0 { out[o] = ','; o += 1 }
+        let item = items[i]
+        o = data.write_members(item.node, mut out, o)
+        o = bh.put_text(mut out, o, ",\"total\":")
+        o = bh.put_i64(mut out, o, item.amount.to_i64() * m)
+        out[o] = '}'
         o += 1
     }
-    let _ = bh.Sys.put(o, "],\"count\":", 10)
-    o = bh.put_u64(o + 10, count)
-    bh.w8(o, '}')
+    o = bh.put_text(mut out, o, "],\"count\":")
+    o = bh.put_u64(mut out, o, count)
+    out[o] = '}'
     o + 1
 }
 
-/// Reverses every array of the document, then rotates it right by `k`.
-@inline @overflow(wrap)
-pub fn reorder(mut j: bh.Json, k: u64) needs { bh.Sys } {
-    for x in 0..j.size() {
-        let .Some((_, n)) = j.entries(x) else { continue }
+/// The document `text` with every array reversed and then rotated right by `k`, or `None` if it isn't
+/// JSON.
+@overflow(wrap)
+pub fn State.reorder(mut s: State, text: [u8], k: u64) -> Option<[u8]> from { s } {
+    if !s.doc.read(text) { return .None }
+    for x in 0..s.doc.size() {
+        let .Some(n) = s.doc.entries(x) else { continue }
         if n < 2 { continue }
         // The narrow division takes half the time.
         let turn = if k < 0x1_0000_0000 { (k.to_u32() % n.to_u32()).to_u64() } else { k % n }
         // Reversing the two parts where they are comes to the same as reversing all and rotating.
-        j.reverse(x, 0, turn)
-        j.reverse(x, turn, n)
+        s.doc.reverse(x, 0, turn)
+        s.doc.reverse(x, turn, n)
     }
+    let room = s.doc.bound(text.len())
+    if s.out.len() < room { s.out.resize(room, 0) }
+    let end = s.doc.write(0, mut s.out.slice_mut(0, room), 0)
+    .Some(s.out.view_range(0, end))
 }
 
 /// A whole number, or `None`.
@@ -83,4 +95,35 @@ pub fn whole(text: [u8]) -> Option<i64> {
         i += 1
     }
     .Some(if neg { (0u64 - x).to_i64() } else { x.to_i64() })
+}
+
+/// The sum of the query's whole-number parameters.
+@overflow(wrap)
+pub fn sum(query: [u8]) -> i64 {
+    let total: i64 = 0
+    let i: u64 = 0
+    while i < query.len() {
+        while i < query.len() && query[i] != '=' && query[i] != '&' { i += 1 }
+        if i < query.len() && query[i] == '=' {
+            let v = i + 1
+            i = v
+            while i < query.len() && query[i] != '&' { i += 1 }
+            if whole(query[v..i]) is .Some(x) { total += x }
+        }
+        i += 1
+    }
+    total
+}
+
+/// The whole number the query gives for a one-letter key.
+@overflow(wrap)
+pub fn query(text: [u8], key: u8) -> Option<i64> {
+    let i: u64 = 0
+    while i < text.len() {
+        let s = i
+        while i < text.len() && text[i] != '&' { i += 1 }
+        if i - s > 2 && text[s] == key && text[s + 1] == '=' { return whole(text[s + 2..i]) }
+        i += 1
+    }
+    .None
 }

@@ -1,5 +1,6 @@
-/// Raw memory: the kernel shares rings and buffers with a worker by address, so the engine keeps
-/// its hot state in plain mapped memory and reads it through these helpers.
+/// Raw memory. The kernel shares rings and socket buffers with a worker by address, and this is all
+/// that touches them: whole blocks go in and out through libc, and everything else in the engine
+/// works on ordinary checked memory.
 namespace bh
 
 /// The libc surface of the whole engine.
@@ -10,7 +11,6 @@ pub extern service Sys {
     fn mov(dst: u64, src: u64, n: u64) -> u64 = "memmove"
     fn put(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy"
     fn get(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
-    // One value at a time. The optimizer makes a single load or store of each.
     fn get16(@ptr mut dst: [u16], src: u64, n: u64) -> u64 = "memcpy"
     fn get32(@ptr mut dst: [u32], src: u64, n: u64) -> u64 = "memcpy"
     fn get64(@ptr mut dst: [u64], src: u64, n: u64) -> u64 = "memcpy"
@@ -21,37 +21,22 @@ pub extern service Sys {
     fn exit(code: i32) = "_exit"
 }
 
-@inline(always) pub fn r8(a: u64) -> u8 needs { Sys } { let x: [u8; 1] = [0]; let _ = Sys.get(mut x, a, 1); x[0] }
-@inline(always) pub fn r16(a: u64) -> u16 needs { Sys } { let x: [u16; 1] = [0]; let _ = Sys.get16(mut x, a, 2); x[0] }
-@inline(always) pub fn r32(a: u64) -> u32 needs { Sys } { let x: [u32; 1] = [0]; let _ = Sys.get32(mut x, a, 4); x[0] }
-@inline(always) pub fn r64(a: u64) -> u64 needs { Sys } { let x: [u64; 1] = [0]; let _ = Sys.get64(mut x, a, 8); x[0] }
-@inline(always) pub fn rv(a: u64) -> simd<u8, 32> needs { Sys } { let x: [u8; 32] = [0; 32]; let _ = Sys.get(mut x, a, 32); std.simd.u8x32.from_array(x) }
-@inline(always) pub fn w8(a: u64, v: u8) needs { Sys } { let _ = Sys.put(a, [v], 1) }
-@inline(always) pub fn w16(a: u64, v: u16) needs { Sys } { let _ = Sys.put16(a, [v], 2) }
-@inline(always) pub fn w32(a: u64, v: u32) needs { Sys } { let _ = Sys.put32(a, [v], 4) }
-@inline(always) pub fn w64(a: u64, v: u64) needs { Sys } { let _ = Sys.put64(a, [v], 8) }
-@inline(always) pub fn wv(a: u64, v: simd<u8, 32>) needs { Sys } { let _ = Sys.put(a, std.simd.u8x32.to_array(v), 32) }
+@inline(always) priv fn r16(a: u64) -> u16 needs { Sys } { let x: [u16; 1] = [0]; let _ = Sys.get16(mut x, a, 2); x[0] }
+@inline(always) priv fn r32(a: u64) -> u32 needs { Sys } { let x: [u32; 1] = [0]; let _ = Sys.get32(mut x, a, 4); x[0] }
+@inline(always) priv fn r64(a: u64) -> u64 needs { Sys } { let x: [u64; 1] = [0]; let _ = Sys.get64(mut x, a, 8); x[0] }
+@inline(always) priv fn w16(a: u64, v: u16) needs { Sys } { let _ = Sys.put16(a, [v], 2) }
+@inline(always) priv fn w32(a: u64, v: u32) needs { Sys } { let _ = Sys.put32(a, [v], 4) }
+@inline(always) priv fn w64(a: u64, v: u64) needs { Sys } { let _ = Sys.put64(a, [v], 8) }
 
 /// Zeroed private pages; the kernel backs a page on its first touch. 0 on failure.
-pub fn pages(bytes: u64) -> u64 needs { Sys } {
+priv fn pages(bytes: u64) -> u64 needs { Sys } {
     let a = Sys.mmap(0, bytes, 3, 0x4022, -1, 0)
     if a == std.u64.MAX { 0 } else { a }
 }
 
-/// Decimal digits of `x`.
-@inline
-pub fn digits(x: u64) -> u64 {
-    if x < 10 { return 1 }
-    if x < 100 { return 2 }
-    let n: u64 = 2
-    let y = x / 100
-    while y > 0 { n += 1; y /= 10 }
-    n
-}
-
 /// The eight decimal digits of `x`, below 10^8, one per byte with the first digit lowest.
 @inline(always) @overflow(wrap)
-pub fn eight(x: u64) -> u64 {
+priv fn eight(x: u64) -> u64 {
     let hi = x / 10_000
     let y = hi | ((x - hi * 10_000) << 32)
     let h = ((y * 10_486) >> 20) & 0x7f_0000_007f
@@ -60,44 +45,48 @@ pub fn eight(x: u64) -> u64 {
     t | ((y - t * 10) << 8)
 }
 
-/// Writes `x` in decimal at `a` and returns the address after it. May write zeroes or digits up to
-/// eight bytes past that.
+/// Writes `x` in decimal at `at` and returns the offset after it. May write up to eight bytes past
+/// that.
 @inline @overflow(wrap)
-pub fn put_u64(a: u64, x: u64) -> u64 needs { Sys } {
+pub fn put_u64(mut out: [u8], at: u64, x: u64) -> u64 {
     if x < 100_000_000 {
         let d = eight(x)
         // Leading zeros go, but the last digit stays.
         let skip = (d | (1u64 << 56)).trailing_zeros() & 56
-        w64(a, (d | 0x3030_3030_3030_3030) >> skip)
-        return a + 8 - (skip >> 3)
+        put_word(mut out, at, (d | 0x3030_3030_3030_3030) >> skip)
+        return at + 8 - (skip >> 3)
     }
     let hi = x / 100_000_000
-    let at = put_u64(a, hi)
-    w64(at, eight(x - hi * 100_000_000) | 0x3030_3030_3030_3030)
-    at + 8
-}
-
-/// The same, writing nothing past the last digit.
-@inline @overflow(wrap)
-pub fn put_exact(a: u64, x: u64) -> u64 needs { Sys } {
-    let end = a + digits(x)
-    let q = end
-    let v = x
-    while v >= 10 {
-        let d = v / 10
-        q -= 1
-        w8(q, (v - d * 10 + 48).to_u8())
-        v = d
-    }
-    w8(q - 1, (v + 48).to_u8())
-    end
+    let mid = put_u64(mut out, at, hi)
+    put_word(mut out, mid, eight(x - hi * 100_000_000) | 0x3030_3030_3030_3030)
+    mid + 8
 }
 
 @inline @overflow(wrap)
-pub fn put_i64(a: u64, x: i64) -> u64 needs { Sys } {
-    if x >= 0 { return put_u64(a, x.to_u64()) }
-    w8(a, '-')
-    put_u64(a + 1, 0u64 - x.to_u64())
+pub fn put_i64(mut out: [u8], at: u64, x: i64) -> u64 {
+    if x >= 0 { return put_u64(mut out, at, x.to_u64()) }
+    out[at] = '-'
+    put_u64(mut out, at + 1, 0u64 - x.to_u64())
+}
+
+/// Eight bytes, the lowest first.
+@inline(always) @overflow(wrap)
+priv fn put_word(mut out: [u8], at: u64, x: u64) {
+    out[at + 7] = (x >> 56).to_u8()
+    out[at] = (x & 0xff).to_u8()
+    out[at + 1] = (x >> 8 & 0xff).to_u8()
+    out[at + 2] = (x >> 16 & 0xff).to_u8()
+    out[at + 3] = (x >> 24 & 0xff).to_u8()
+    out[at + 4] = (x >> 32 & 0xff).to_u8()
+    out[at + 5] = (x >> 40 & 0xff).to_u8()
+    out[at + 6] = (x >> 48 & 0xff).to_u8()
+}
+
+/// Writes all of `text` and returns the offset after it.
+@inline @overflow(wrap)
+pub fn put_text(mut out: [u8], at: u64, text: [u8]) -> u64 {
+    for i in 0..text.len() { out[at + i] = text[i] }
+    at + text.len()
 }
 
 /// Zeroed pages that forked processes share.
@@ -108,11 +97,11 @@ priv fn shared_pages(bytes: u64) -> u64 needs { Sys } {
 
 /// Address of a buffer's first byte.
 @inline(always)
-pub fn addr(mut b: std.bytes.Bytes) -> u64 needs { Sys } { Sys.get(mut b.slice_mut(0, 0), 0, 0) }
+priv fn addr(mut b: std.bytes.Bytes) -> u64 needs { Sys } { Sys.get(mut b.slice_mut(0, 0), 0, 0) }
 
 /// Appends the `n` bytes at `p` to `b`.
 @inline(always) @overflow(wrap)
-pub fn append(mut b: std.bytes.Bytes, p: u64, n: u64) needs { Sys } {
+priv fn append(mut b: std.bytes.Bytes, p: u64, n: u64) needs { Sys } {
     let at = b.len()
     b.resize(at + n, 0)
     let _ = Sys.get(mut b.slice_mut(at, at + n), p, n)

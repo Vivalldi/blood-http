@@ -32,6 +32,8 @@ pub struct Ring {
     priv sq_mask: u64 = 0
     priv sqes: u64 = 0
     priv tail: u32 = 0
+    /// The kernel's head when it was last looked at.
+    priv head: u32 = 0
     priv cq_head: u64 = 0
     priv cq_tail: u64 = 0
     priv cq_mask: u64 = 0
@@ -91,8 +93,7 @@ pub fn Ring.open(files: u64) -> Option<Ring> needs { Sys } {
     if Sys.sc(427, r.fd, 13, reg, 32, 0, 0) < 0 { return .None }
     // PBUF_RING, group 0. Some Ubuntu 6.8 kernels want a nonzero reserved word (LP 2162843).
     r.buf_ring = pages(RECV_BUFS * 16)
-    // One spare page: the parser may load a word past the end of the last buffer.
-    r.bufs = pages(RECV_BUFS * RECV_BYTES + 4096)
+    r.bufs = pages(RECV_BUFS * RECV_BYTES)
     if r.buf_ring == 0 || r.bufs == 0 { return .None }
     for i in 0..8 { w64(reg + i * 8, 0) }
     w64(reg, r.buf_ring)
@@ -117,6 +118,7 @@ pub fn Ring.open(files: u64) -> Option<Ring> needs { Sys } {
 @inline(always) @overflow(wrap)
 pub fn Ring.give_buf(mut r: Ring, id: u64) needs { Sys } {
     let e = r.buf_ring + (r.buf_tail & (RECV_BUFS - 1)) * 16
+    // The first entry's last two bytes are the ring's tail.
     w64(e, r.bufs + id * RECV_BYTES)
     w32(e + 8, RECV_BYTES.to_u32())
     w16(e + 12, id.to_u16())
@@ -131,16 +133,9 @@ pub fn Ring.publish_bufs(r: Ring) needs { Sys } { w16(r.buf_ring + 14, r.buf_tai
 pub fn Ring.push(mut r: Ring, head: u64, fd: u64, off: u64, addr: u64, len: u64, op_flags: u64, ud: u64, file: u64)
     needs { Sys }
 {
-    if (r.tail - r32(r.sq_head)).to_u64() > r.sq_mask { r.flush() }
-    let e = r.sqes + (r.tail.to_u64() & r.sq_mask) * 64
-    w64(e, head | (fd << 32))
-    w64(e + 8, off)
-    w64(e + 16, addr)
-    w64(e + 24, len | (op_flags << 32))
-    w64(e + 32, ud)
-    w64(e + 40, file << 32)
-    w64(e + 48, 0)
-    w64(e + 56, 0)
+    if (r.tail - r.head).to_u64() > r.sq_mask { r.flush() }
+    let _ = Sys.put64(r.sqes + (r.tail.to_u64() & r.sq_mask) * 64,
+        [head | (fd << 32), off, addr, len | (op_flags << 32), ud, file << 32, 0, 0], 64)
     r.tail += 1
 }
 
@@ -150,6 +145,7 @@ pub fn Ring.flush(mut r: Ring) needs { Sys } {
     while (r.tail - r32(r.sq_head)).to_u64() > r.sq_mask {
         let _ = Sys.sc(426, r.fd, (r.tail - r32(r.sq_head)).to_u64(), 0, r.enter_flags, 0, 0)
     }
+    r.head = r32(r.sq_head)
 }
 
 /// Submits everything queued and waits for `min` completions, at most `wait_ns` if it isn't MAX.

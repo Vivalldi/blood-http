@@ -1,95 +1,75 @@
-/// The tuned entry: the same server and settings, with handlers on the engine's own interface.
-/// They read a request where it was received and write the response where it is sent from.
+/// The tuned entry: the same server, settings and JSON, with handlers on the engine's own interface.
+/// They find what they need in the request's text and append to the connection's output, without the
+/// router, `http.Request` and `http.Response` between.
 namespace arena.tuned
 
-/// What a worker keeps, made with its first request.
-struct State {
-    data: arena.Dataset
-    doc: bh.Json
-    /// Heads with their lengths, 0 until made.
-    text: (u64, u64)
-    json: (u64, u64)
-    bytes: (u64, u64)
-}
-
-fn keep() -> std.sync.Shared<std.sync.Mutex<State>> needs { std.sys.Fs, bh.Sys } {
-    std.sync.Shared.new_mutex<State>(State { data: arena.Dataset.load(), doc: bh.Json.new(2_097_152 + 64), text: (0, 0), json: (0, 0), bytes: (0, 0) })
-}
-
-layer Arena: bh.Raw needs { std.sys.Fs, bh.Sys } {
-    let state: std.sync.Shared<std.sync.Mutex<State>> = keep()
+layer Arena: bh.Raw needs { std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<arena.State>> = keep()
 
     fn route(mut w: bh.Worker, slot: u64) { std.sync.Shared.with_mutex(state, { mut s => answer(mut s, mut w, slot) }) }
-    fn due(mut w: bh.Worker, value: u64) { std.sync.Shared.with_mutex(state, { mut s => number(s, mut w, value.to_i64()) }) }
+    fn due(mut w: bh.Worker, value: u64) { number(mut w, value.to_i64()) }
 }
 
+fn keep() -> std.sync.Shared<std.sync.Mutex<arena.State>> needs { std.sys.Fs } {
+    std.sync.Shared.new_mutex<arena.State>(arena.State.load())
+}
+
+const JSON: str = "application/json"
+
 @overflow(wrap)
-fn answer(mut s: State, mut w: bh.Worker, slot: u64) needs { bh.Sys } {
-    if s.text.0 == 0 {
-        s.text = w.head("text/plain")
-        s.json = w.head("application/json")
-        s.bytes = w.head("application/octet-stream")
-    }
-    let p = w.req.path
-    let n = w.req.path_len
-    let method = w.req.method
-    if n == 11 && bh.same(p, "/baseline11") {
-        if method > 2 { w.refuse(405); return }
-        let sum = query_sum(w.req)
-        if w.req.body_len > 0 {
-            let a = w.req.body
-            let b = a + w.req.body_len
-            while a < b && bh.r8(a) <= ' ' { a += 1 }
-            while b > a && bh.r8(b - 1) <= ' ' { b -= 1 }
-            match bh.number(a, b) {
+fn answer(mut s: arena.State, mut w: bh.Worker, slot: u64) {
+    let q = w.req
+    let get = q.method == 1
+    let post = q.method == 2
+    let path = w.request.rx.view_range(q.path, q.path + q.path_len)
+    let query = w.request.rx.view_range(q.query, q.query_end)
+    let body = w.request.rx.view_range(q.body, q.body + q.body_len)
+    if std.bytes.eq(path, "/baseline11") {
+        if !get && !post { w.refuse(405); return }
+        let sum = arena.sum(query)
+        if q.body_len > 0 {
+            match arena.whole(std.bytes.trim_ascii(body)) {
                 .Some(x) => { sum += x }
                 .None => { w.refuse(400); return }
             }
         }
-        number(s, mut w, sum)
+        number(mut w, sum)
         return
     }
-    if n > 7 && bh.same(p, "/delay/") {
-        if method != 1 { w.refuse(405); return }
-        match bh.number(p + 7, p + n) {
+    if std.bytes.starts_with(path, "/delay/") {
+        if !get { w.refuse(405); return }
+        match arena.whole(path[7..path.len()]) {
             .Some(ms) if ms >= 0 && ms <= 86_400_000 => {
-                if ms == 0 { number(s, mut w, 0) } else { w.defer_reply(slot, ms.to_u64(), ms.to_u64()) }
+                if ms == 0 { number(mut w, 0) } else { w.defer_reply(slot, ms.to_u64(), ms.to_u64()) }
             }
             _ => w.refuse(400)
         }
         return
     }
-    if n == 5 && bh.same(p, "/json") {
-        if method != 2 { w.refuse(405); return }
-        let k: i64 = match bh.query_one(w.req, 'k') {
-            .Some(x) if x >= 0 => x
-            _ => { w.refuse(400); return }
+    if std.bytes.eq(path, "/json") {
+        if !post { w.refuse(405); return }
+        match arena.query(query, 'k') {
+            .Some(k) if k >= 0 => match s.reorder(body, k.to_u64()) {
+                .Some(text) => { w.begin(JSON, text.len()); w.wire.push_bytes(text) }
+                .None => w.refuse(400)
+            }
+            _ => w.refuse(400)
         }
-        if !s.doc.parse(w.req.body, w.req.body_len) { w.refuse(400); return }
-        arena.reorder(mut s.doc, k.to_u64())
-        let at = w.room(s.doc.bound(w.req.body_len) + bh.HEAD_ROOM * 2) + bh.HEAD_ROOM
-        let end = s.doc.write(0, at)
-        w.answer_body(s.json.0, s.json.1, at, end)
         return
     }
-    if n == 5 && bh.same(p, "/echo") {
-        if method != 2 { w.refuse(405); return }
-        let len = w.req.body_len
-        let o = w.room(bh.HEAD_ROOM + len)
-        bh.copy_head(o, s.bytes.0)
-        o = w.end_head(bh.put_u64(o + s.bytes.1, len))
-        let _ = bh.Sys.cpy(o, w.req.body, len)
-        w.out_end = o + len
+    if std.bytes.eq(path, "/echo") {
+        if !post { w.refuse(405); return }
+        w.begin("application/octet-stream", body.len())
+        w.wire.push_bytes(body)
         return
     }
-    if n > 6 && bh.same(p, "/json/") {
-        if method != 1 { w.refuse(405); return }
-        match bh.number(p + 6, p + n) {
+    if std.bytes.starts_with(path, "/json/") {
+        if !get { w.refuse(405); return }
+        match arena.whole(path[6..path.len()]) {
             .Some(count) if count >= 0 => {
-                let m: i64 = match bh.query_one(w.req, 'm') { .Some(x) => x, .None => 1 }
-                let at = w.room(s.data.bound + bh.HEAD_ROOM * 2) + bh.HEAD_ROOM
-                let end = s.data.write(count.to_u64(), m, at)
-                w.answer_body(s.json.0, s.json.1, at, end)
+                let text = s.list(count.to_u64(), arena.query(query, 'm') ?? 1)
+                w.begin(JSON, text.len())
+                w.wire.push_bytes(text)
             }
             _ => w.refuse(400)
         }
@@ -99,32 +79,11 @@ fn answer(mut s: State, mut w: bh.Worker, slot: u64) needs { bh.Sys } {
 }
 
 /// 200 with a whole number as text.
-@inline @overflow(wrap)
-fn number(s: State, mut w: bh.Worker, x: i64) needs { bh.Sys } {
-    let o = w.room(bh.HEAD_ROOM)
-    bh.copy_head(o, s.text.0)
-    let mag = if x < 0 { 0u64 - x.to_u64() } else { x.to_u64() }
-    o = bh.put_u64(o + s.text.1, bh.digits(mag) + (if x < 0 { 1u64 } else { 0 }))
-    o = w.end_head(o)
-    w.out_end = bh.put_i64(o, x)
-}
-
-/// The sum of the query's whole-number parameters.
-@inline @overflow(wrap)
-fn query_sum(q: bh.Req) -> i64 needs { bh.Sys } {
-    let sum: i64 = 0
-    let i = q.query
-    while i < q.query_end {
-        while i < q.query_end && bh.r8(i) != '=' && bh.r8(i) != '&' { i += 1 }
-        if i < q.query_end && bh.r8(i) == '=' {
-            let v = i + 1
-            i = v
-            while i < q.query_end && bh.r8(i) != '&' { i += 1 }
-            if bh.number(v, i) is .Some(x) { sum += x }
-        }
-        i += 1
-    }
-    sum
+fn number(mut w: bh.Worker, x: i64) {
+    let digits: [u8; 32] = [0; 32]
+    let n = bh.put_i64(mut digits, 0, x)
+    w.begin("text/plain", n)
+    w.wire.push_bytes(digits[0..n])
 }
 
 pub fn main() -> u8 {

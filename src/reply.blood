@@ -1,11 +1,7 @@
 /// Responses the engine writes itself, their heads, and its counters.
 namespace bh
 
-/// Room any response head fits in.
-pub const HEAD_ROOM: u64 = 256
 priv const STATUS_OK: str = "HTTP/1.1 200 OK\r\n"
-priv const DATE_BYTES: u64 = 37
-priv const HEAD_SLOT: u64 = 256
 
 // Counters, 8 bytes each. Every worker has 64 bytes of its own.
 priv const S_ACCEPTED: u64 = 0
@@ -18,62 +14,23 @@ priv const S_BYTES: u64 = 64
 @inline(always) @overflow(wrap)
 pub fn Worker.count(w: Worker, at: u64, n: u64) needs { Sys } { w64(w.stats + at, r64(w.stats + at) + n) }
 
-/// Prepares the head of a `200` with a `Content-Type`, up to where its `Content-Length` digits go.
-/// Its address stays the same, and the engine keeps its `Date` current. At most 16, of up to 128
-/// bytes; call it from [[Raw.route]] the first time a worker needs one.
-@overflow(wrap)
-pub fn Worker.head(mut w: Worker, content_type: str) -> (u64, u64) needs { Sys } {
-    let line = "${STATUS_OK}${w.date.to_str() catch { std.Malformed { .. } => "" }}Content-Type: ${content_type}\r\nContent-Length: "
-    if w.head_n == 16 || line.len() > 128 { Sys.exit(6) }
-    let at = w.heads + w.head_n * HEAD_SLOT
-    let _ = Sys.put(at, line, line.len())
-    w.head_n += 1
-    (at, line.len())
+/// Writes the head of a `200` whose body, `n` bytes of `content_type`, the caller appends to `w.wire`.
+@inline
+pub fn Worker.begin(mut w: Worker, content_type: str, n: u64) {
+    w.wire.push_bytes(w.ok.view_of())
+    w.wire.push_str("Content-Type: ")
+    w.wire.push_str(content_type)
+    w.wire.push_str("\r\nContent-Length: ")
+    w.wire.push_u64(n)
+    w.end_head()
 }
 
-/// Copies a head of up to 128 bytes. All 128 are written.
-@inline(always) @overflow(wrap)
-pub fn copy_head(to: u64, from: u64) needs { Sys } {
-    wv(to, rv(from))
-    wv(to + 32, rv(from + 32))
-    wv(to + 64, rv(from + 64))
-    wv(to + 96, rv(from + 96))
-}
-
-/// Ends a head after its `Content-Length` digits.
-@inline @overflow(wrap)
-pub fn Worker.end_head(w: Worker, at: u64) -> u64 needs { Sys } {
-    if w.req.close {
-        let _ = Sys.put(at, "\r\nConnection: close\r\n\r\n", 23)
-        return at + 23
-    }
-    w32(at, 0x0a0d_0a0d)
-    at + 4
-}
-
-/// Puts a head in front of the body a handler has already written at `[body, end)`, which has
-/// [[HEAD_ROOM]] before it.
-@inline @overflow(wrap)
-pub fn Worker.answer_body(mut w: Worker, head: u64, head_len: u64, body: u64, end: u64) needs { Sys } {
-    let n = end - body
-    let extra: u64 = if w.req.close { 23 } else { 4 }
-    let size = head_len + digits(n) + extra
-    let o = w.out_end
-    if o == w.out && w.out_buf != 0 {
-        // Nothing before it: start the output right where this head starts.
-        o = body - size
-        w.out = o
-    } else {
-        let _ = Sys.mov(o + size, body, n)
-    }
-    let _ = Sys.cpy(o, head, head_len)
-    let _ = w.end_head(put_exact(o + head_len, n))
-    w.out_end = o + size + n
-}
+@inline
+priv fn Worker.end_head(mut w: Worker) { w.wire.push_str(if w.req.close { "\r\nConnection: close\r\n\r\n" } else { "\r\n\r\n" }) }
 
 /// Answers with a status and no body.
 @overflow(wrap)
-pub fn Worker.refuse(mut w: Worker, status: u64) needs { Sys } {
+pub fn Worker.refuse(mut w: Worker, status: u64) {
     let reason: str = match status {
         400 => "Bad Request"
         404 => "Not Found"
@@ -86,17 +43,20 @@ pub fn Worker.refuse(mut w: Worker, status: u64) needs { Sys } {
         505 => "HTTP Version Not Supported"
         _ => "Error"
     }
-    let o = w.room(HEAD_ROOM)
-    let _ = Sys.put(o, "HTTP/1.1 ", 9)
-    o = put_u64(o + 9, status)
-    w8(o, ' ')
-    let _ = Sys.put(o + 1, reason, reason.len())
-    o += 1 + reason.len()
-    w16(o, 0x0a0d)
-    let _ = Sys.put(o + 2, w.date.view_of(), DATE_BYTES)
-    o += 2 + DATE_BYTES
-    let _ = Sys.put(o, "Content-Length: 0", 17)
-    w.out_end = w.end_head(o + 17)
+    w.wire.push_str("HTTP/1.1 ")
+    w.wire.push_u64(status)
+    w.wire.push_byte(' ')
+    w.wire.push_str(reason)
+    w.wire.push_str("\r\n")
+    w.wire.push_bytes(w.date.view_of())
+    w.wire.push_str("Content-Length: 0")
+    w.end_head()
+}
+
+@inline(always)
+pub fn Worker.is_stats(w: Worker) -> bool {
+    let path = w.settings.stats_path
+    path.len() > 0 && w.req.path_len == path.len() && std.bytes.eq(w.request.rx.view_range(w.req.path, w.req.path + path.len()), path)
 }
 
 /// Every worker's counters added up, in the text format Prometheus reads.
@@ -108,28 +68,20 @@ pub fn Worker.answer_stats(mut w: Worker) needs { Sys } {
         for k in 0..5 { sum[k] += r64(w.all_stats + i * S_BYTES + k * 8) }
     }
     let text = "# TYPE bh_connections_total counter\nbh_connections_total ${sum[0]}\n# TYPE bh_requests_total counter\nbh_requests_total ${sum[1]}\n# TYPE bh_refused_total counter\nbh_refused_total ${sum[2]}\n# TYPE bh_timeouts_total counter\nbh_timeouts_total ${sum[3]}\n# TYPE bh_connections_open gauge\nbh_connections_open ${sum[4]}\n"
-    let o = w.room(HEAD_ROOM + text.len())
-    let _ = Sys.put(o, STATUS_OK, STATUS_OK.len())
-    o += STATUS_OK.len()
-    let _ = Sys.put(o, w.date.view_of(), DATE_BYTES)
-    o += DATE_BYTES
-    let kind = "Content-Type: text/plain; version=0.0.4\r\nContent-Length: "
-    let _ = Sys.put(o, kind, kind.len())
-    o = w.end_head(put_u64(o + kind.len(), text.len()))
-    let _ = Sys.put(o, text, text.len())
-    w.out_end = o + text.len()
+    w.begin("text/plain; version=0.0.4", text.len())
+    w.wire.push_str(text)
 }
 
 /// Once a second: writes the date again.
 @overflow(wrap)
 pub fn Worker.tick(mut w: Worker, now: u64) needs { Sys } {
     w.second = now / 1_000_000_000
-    let clock = w.heads + 16 * HEAD_SLOT
-    let _ = Sys.sc(228, 0, clock, 0, 0, 0, 0)
-    let line = date_line(r64(clock))
+    let _ = Sys.sc(228, 0, w.clock, 0, 0, 0, 0)
     w.date.clear()
-    w.date.push_str(line)
-    for i in 0..w.head_n { let _ = Sys.put(w.heads + i * HEAD_SLOT + STATUS_OK.len(), line, DATE_BYTES) }
+    w.date.push_str(date_line(r64(w.clock)))
+    w.ok.clear()
+    w.ok.push_str(STATUS_OK)
+    w.ok.push_bytes(w.date.view_of())
 }
 
 /// The `Date` header for a Unix time.

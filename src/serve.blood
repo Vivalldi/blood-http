@@ -413,8 +413,7 @@ priv fn work(plan: Plan, seat: u64, stop: u64) needs { Raw, Sys, std.sys.Fs } {
         w64(mask + (cpu >> 6) * 8, 1u64 << (cpu & 63))
         let _ = Sys.sc(203, 0, 1024, mask, 0, 0, 0)
     }
-    let slots = plan.slots
-    let ring = match Ring.open(slots) {
+    let ring = match Ring.open(plan.slots) {
         .Some(r) => r
         .None => { Sys.exit(4); return }
     }
@@ -427,25 +426,22 @@ priv fn work(plan: Plan, seat: u64, stop: u64) needs { Raw, Sys, std.sys.Fs } {
     let settings = plan.settings.clone()
     let w = Worker {
         ring
-        slots
-        conns: pages(slots * C_BYTES)
-        since: pages(slots * 4)
         listener: if plan.listeners.is_empty() { 0 } else { plan.listeners[seat] }
         tls_listener: if plan.tls_listeners.is_empty() { 0 } else { plan.tls_listeners[seat] }
         free: pages(4096)
-        small: pages(SMALL_BYTES + 4096)
-        small_prev: pages(SMALL_BYTES + 4096)
-        again: pages(slots * 8)
+        small: pages(SMALL_BYTES)
+        small_prev: pages(SMALL_BYTES)
         req: Req { max_body: settings.max_body }
-        timers: Timers.new(slots)
-        tls: TlsHost.new(move server, slots)
+        timers: Timers {}
+        tls: TlsHost.new(move server)
         second: std.u64.MAX
         held_max: settings.max_body * 2 + 65_536
         settings
         stats: plan.stats + seat * S_BYTES
         all_stats: plan.stats
         date: std.bytes.Bytes.new()
-        heads: pages(8192)
+        ok: std.bytes.Bytes.new()
+        clock: pages(4096)
         router: plan.router.clone()
         request: http.Request.from_wire(http.WireRequest { head: NO_HEAD, body: NO_SPAN }, std.bytes.Bytes.new())
         wire: std.bytes.Bytes.new()
