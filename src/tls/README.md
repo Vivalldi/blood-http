@@ -18,7 +18,7 @@ Both roles support all three RFC 8446 §B.4 suites, X25519/P-256, at most one He
 ALPN. The server selects an SNI identity with optional fallback and signs CertificateVerify with
 Ed25519, ECDSA P-256/P-384 (RFC 6979), or RSA-PSS (`rsa_pss_rsae_sha256/384/512`) for
 2048–4096-bit two-prime keys. RSA-PSS signing is blinded and post-checked (a failed post-check wipes the candidate signature before returning `BadSignature`); signing failures (blinding
-exhaustion, failed `r * r^-1 == 1 mod n`, malformed packed RSA keys, mismatched key/scheme pairs)
+exhaustion, a blinding factor not coprime to `n`, inconsistent CRT parts, malformed packed RSA keys, mismatched key/scheme pairs)
 fail `BadSignature` rather than trapping, and in a server handshake fail `Rule.InternalError`
 (`internal_error`) before `ServerHello`. Client verifies Ed25519, ECDSA P-256/P-384, RSA-PSS
 (`rsa_pss_rsae_*`, `rsa_pss_pss_*`); PKCS#1 v1.5 is certificate-only.

@@ -104,6 +104,8 @@ the router and the values between, and gives up their convenience. `arena/src/tu
 - **One system call per round.** Accepts and receives are multishot, receives land in provided buffers,
   and everything a round produces goes in with the next wait. A round with a single event sends its
   response by itself: with nothing to batch it with, a trip through the ring only costs more.
+- **A handshake is mostly one RSA signature**, so the patch to the `tls` package takes the blinding off
+  without inverting it, and has multiplication and squaring for RSA-2048's 16-limb primes.
 - **Few receive buffers** are with the kernel at a time, as many as recent rounds needed, so that input
   lands in memory the CPU still has in its cache.
 - **Small responses leave side by side** in quiet sends without a completion. Pipelined ones share a send.

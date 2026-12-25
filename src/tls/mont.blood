@@ -325,6 +325,60 @@ priv fn mont_sqr_raw(mut w: [u64], a: [u64], n: [u64], k: u64, n0inv: u64)
     w[2 * k] = ov
 }
 
+/// blood-http: the halves of an RSA-2048 key are 16 limbs, and signing with one is nearly all there is
+/// to a handshake. The functions below do what [[mont_mul_raw]] and [[mont_sqr_raw]] do, for that size
+/// alone, so that the compiler can unroll every row and drop its checks.
+///
+/// `w[16..=32] = w[0..32] / R mod n` (unreduced, `< 2n`) for `w[0..32] < n * R`, constant time.
+@inline(always) @overflow(wrap)
+priv fn mont_redc16(mut w: [u64], n: [u64], n0inv: u64) requires w.len >= 33 && n.len >= 16 {
+    let ov: u64 = 0
+    for i in 0u64..16u64 {
+        let q: u64 = w[i] * n0inv
+        let c: u64 = mont_addmul_row(mut w[i..i + 16], n, q, 16)
+        let (s, o) = mont_adc2(w[i + 16], c, ov)
+        w[i + 16] = s
+        ov = o
+    }
+    w[32] = ov
+}
+
+/// `w[16..=32] = a * b / R mod n` (unreduced, `< 2n`), with at least one of `a`, `b` below `n`.
+/// Finish with [[mont_reduce]] on `w[16..]`. `w` must not alias `a`, `b`, or `n`.
+@inline(never) @overflow(wrap)
+priv fn mont_mul16(mut w: [u64], a: [u64], b: [u64], n: [u64], n0inv: u64)
+    requires w.len >= 33 && a.len >= 16 && b.len >= 16 && n.len >= 16 {
+    for i in 0u64..16u64 { w[i] = 0 }
+    for i in 0u64..16u64 { w[i + 16] = mont_addmul_row(mut w[i..i + 16], a, b[i], 16) }
+    mont_redc16(mut w, n, n0inv)
+}
+
+/// `w[16..=32] = a^2 / R mod n` (unreduced, `< 2n`) for `a < n`; see [[mont_mul16]].
+@inline(never) @overflow(wrap)
+priv fn mont_sqr16(mut w: [u64], a: [u64], n: [u64], n0inv: u64)
+    requires w.len >= 33 && a.len >= 16 && n.len >= 16 {
+    // The products of different limbs, once each; then twice that, and the squares.
+    for i in 0u64..16u64 { w[i] = 0 }
+    for i in 0u64..15u64 {
+        w[i + 16] = mont_addmul_row(mut w[2 * i + 1..i + 16], a[i + 1..16], a[i], 15 - i)
+    }
+    w[31] = 0
+    let sh: u64 = 0
+    let dc: u64 = 0
+    for i in 0u64..16u64 {
+        let d = a[i].mul_wide(a[i])
+        let v0: u64 = w[2 * i]
+        let v1: u64 = w[2 * i + 1]
+        let (l0, c1) = mont_adc2((v0 << 1) | sh, d.lo, dc)
+        let (l1, c2) = mont_adc2((v1 << 1) | (v0 >> 63), d.hi, c1)
+        w[2 * i] = l0
+        w[2 * i + 1] = l1
+        sh = v1 >> 63
+        dc = c2
+    }
+    mont_redc16(mut w, n, n0inv)
+}
+
 /// Constant-time Montgomery exit: `t[0..=k] = a / R mod n` (unreduced, `< 2n`) for `a < n`.
 @overflow(wrap)
 priv fn mont_reduce_one(mut t: [u64], a: [u64], n: [u64], k: u64, n0inv: u64)

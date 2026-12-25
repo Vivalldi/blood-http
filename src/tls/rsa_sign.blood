@@ -63,6 +63,11 @@ priv fn rsa_ct_mul_small(mut out: [u64; 66], a: [u64; 66], al: u64, m: u64) {
 /// a * b / R mod n using caller-owned scratch `t`, constant time. `t` must not alias `a`, `b`, `n`, or `out`.
 @inline
 priv fn rsa_ct_mul_scratch(mut out: [u64; 66], a: [u64; 66], b: [u64; 66], n: [u64; 66], k: u64, n0inv: u64, mut t: [u64; 66]) {
+    if k == 16 {
+        mont_mul16(mut t, a, b, n, n0inv)
+        mont_reduce(mut out, t[16..33], n, 16)
+        return
+    }
     mont_mul_raw(mut t, a, b, n, k, n0inv)
     mont_reduce(mut out, t, n, k)
 }
@@ -566,7 +571,10 @@ pub fn rsa_private_valid(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], 
 priv fn rsa_ct_sqr_scratch(
     mut out: [u64; 66], a: [u64; 66], n: [u64; 66], k: u64, n0inv: u64, mut t: [u64; 66], mut w: [u64; 133],
 ) requires k >= 1 && k < RSA_CT_LIMBS {
-    if k >= RSA_SQR_MIN_LIMBS {
+    if k == 16 {
+        mont_sqr16(mut w, a, n, n0inv)
+        mont_reduce(mut out, w[16..33], n, 16)
+    } else if k >= RSA_SQR_MIN_LIMBS {
         mont_sqr_raw(mut w, a, n, k, n0inv)
         mont_reduce(mut out, w[k..2 * k + 1], n, k)
     } else {
@@ -676,6 +684,18 @@ priv fn rsa_ct_blind_exp_mod_p(
     b = 0u64.black_box()
     let _b: u64 = b.black_box()
     let _ = mont_add_into(mut exp_blind, exp, prod, k_crt + 1)
+    // blood-http: `k_crt` has a limb to spare for primes of unequal size. The usual prime, half as long
+    // as the modulus, does without it. That says no more about the prime than its length.
+    if k_crt >= 3 && prime[k_crt - 1] == 0 {
+        // `R` is 2^64 times smaller too: `rr * 2^(64 * (k_crt - 3)) / R'` is `R'^2`.
+        let shift: [u64; 66] = [0; 66]
+        let rr_short: [u64; 66] = [0; 66]
+        defer rsa_ct_wipe(mut rr_short)
+        shift[k_crt - 3] = 1
+        rsa_ct_mul_mod(mut rr_short, rr, shift, prime, k_crt - 1, n0inv)
+        rsa_ct_exp_mod_bits(mut out, base, exp_blind, 64 * k_crt, prime, k_crt - 1, rr_short, n0inv)
+        return
+    }
     rsa_ct_exp_mod_bits(mut out, base, exp_blind, 64 * (k_crt + 1), prime, k_crt, rr, n0inv)
 }
 
@@ -746,6 +766,27 @@ priv fn rsa_ct_blind_n_base(
     rsa_ct_mul_plain_mod(mut m_blind, m, r_e, na, kn_limbs, rrn, n0n)
 }
 
+/// blood-http: blinds `m < n` as `m_blind = m * r^e mod n`, and computes what takes the blinding off
+/// `m_blind^(d - 1)`, `unblind = m * r^(e - 1) mod n`:
+///
+///     m_blind^(d - 1) * unblind = m^(d - 1) * r^(e * d - e) * m * r^(e - 1) = m^d * r^(e * d - 1) = m^d
+///
+/// That needs no inverse of `r`, which would take two more exponentiations.
+priv fn rsa_ct_blind_n_pair(
+    r: [u64; 66], e_bytes: [u8], m: [u64; 66],
+    na: [u64; 66], kn_limbs: u64, rrn: [u64; 66], n0n: u64,
+    mut m_blind: [u64; 66], mut unblind: [u64; 66],
+) requires e_bytes.len > 0 && e_bytes.len <= 8 {
+    let ea: [u64; 66] = [0; 66]
+    let r_e1: [u64; 66] = [0; 66]
+    defer rsa_ct_wipe(mut ea)
+    defer rsa_ct_wipe(mut r_e1)
+    ea[0] = be_uint(e_bytes, 0, e_bytes.len) - 1
+    rsa_ct_exp_mod_bits(mut r_e1, r, ea, rsa_bits(e_bytes), na, kn_limbs, rrn, n0n)
+    rsa_ct_mul_plain_mod(mut unblind, m, r_e1, na, kn_limbs, rrn, n0n)
+    rsa_ct_mul_plain_mod(mut m_blind, unblind, r, na, kn_limbs, rrn, n0n)
+}
+
 /// Computes `r_inv = r^-1 mod n` in constant time via exponent-blinded Fermat inversion modulo `p`
 /// (`r_p^(p - 2 + b_ip * (p - 1)) mod p`) and `q` (`r_q^(q - 2 + b_iq * (q - 1)) mod q`), followed
 /// by constant-time Garner recombination.
@@ -777,9 +818,9 @@ priv fn rsa_ct_inv_crt_mod_n(
 /// (Kocher 1996) and exponent-blinded CRT. Samples invertible `r` in `[2, n - 1]` from a PRK over
 /// `blind_seed`, `secret`, and `em`, blinds `m_blind = em * r^e mod n` before any reduction modulo
 /// `p`/`q`, runs exponent-blinded CRT exponentiation and Garner recombination to obtain
-/// `s_blind = m_blind^d mod n`, and unblinds afterward via `s = s_blind * r^-1 mod n` after
-/// verifying `r * r^-1 == 1 (mod n)`. Fails closed with `BadSignature` when `em >= n`, when the
-/// blinding factor cannot be inverted, or when cached CRT parameters are inconsistent.
+/// `s_blind = m_blind^(d - 1) mod n`, and unblinds afterward via `s = s_blind * em * r^(e - 1) mod n`
+/// (blood-http: see [[rsa_ct_blind_n_pair]]). Fails closed with `BadSignature` when `em >= n`, when the
+/// blinding factor shares a factor with `n`, or when cached CRT parameters are inconsistent.
 priv fn rsa_crt_sign(secret: [u8], em: [u8], blind_seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
     if !rsa_secret_wellformed(secret) { fail BadSignature {} }
     let k: u64 = rsa_secret_k(secret)
@@ -796,7 +837,6 @@ priv fn rsa_crt_sign(secret: [u8], em: [u8], blind_seed: [u8; 32]) -> Vec<u8> fa
     let rrn: [u64; 66] = [0; 66]
     let ema: [u64; 66] = [0; 66]
     let zero: [u64; 66] = [0; 66]
-    let one: [u64; 66] = [0; 66]
     let pa: [u64; 66] = [0; 66]
     let qa: [u64; 66] = [0; 66]
     let dpa: [u64; 66] = [0; 66]
@@ -807,8 +847,10 @@ priv fn rsa_crt_sign(secret: [u8], em: [u8], blind_seed: [u8; 32]) -> Vec<u8> fa
     let r: [u64; 66] = [0; 66]
     let r_p: [u64; 66] = [0; 66]
     let r_q: [u64; 66] = [0; 66]
-    let r_inv: [u64; 66] = [0; 66]
-    let inv_check: [u64; 66] = [0; 66]
+    let one: [u64; 66] = [0; 66]
+    let unblind: [u64; 66] = [0; 66]
+    let qp: [u64; 66] = [0; 66]
+    let qi_check: [u64; 66] = [0; 66]
     let m_blind: [u64; 66] = [0; 66]
     let cp: [u64; 66] = [0; 66]
     let cq: [u64; 66] = [0; 66]
@@ -820,7 +862,6 @@ priv fn rsa_crt_sign(secret: [u8], em: [u8], blind_seed: [u8; 32]) -> Vec<u8> fa
     defer rsa_ct_wipe(mut rrn)
     defer rsa_ct_wipe(mut ema)
     defer rsa_ct_wipe(mut zero)
-    defer rsa_ct_wipe(mut one)
     defer rsa_ct_wipe(mut pa)
     defer rsa_ct_wipe(mut qa)
     defer rsa_ct_wipe(mut dpa)
@@ -831,8 +872,10 @@ priv fn rsa_crt_sign(secret: [u8], em: [u8], blind_seed: [u8; 32]) -> Vec<u8> fa
     defer rsa_ct_wipe(mut r)
     defer rsa_ct_wipe(mut r_p)
     defer rsa_ct_wipe(mut r_q)
-    defer rsa_ct_wipe(mut r_inv)
-    defer rsa_ct_wipe(mut inv_check)
+    defer rsa_ct_wipe(mut unblind)
+    defer rsa_ct_wipe(mut qp)
+    defer rsa_ct_wipe(mut qi_check)
+    one[0] = 1
     defer rsa_ct_wipe(mut m_blind)
     defer rsa_ct_wipe(mut cp)
     defer rsa_ct_wipe(mut cq)
@@ -848,7 +891,6 @@ priv fn rsa_crt_sign(secret: [u8], em: [u8], blind_seed: [u8; 32]) -> Vec<u8> fa
     mont_load_be(mut dpa, dp_bytes)
     mont_load_be(mut dqa, dq_bytes)
     mont_load_be(mut qia, qi_bytes)
-    one[0] = 1
     let kn_limbs: u64 = (k + 7) / 8
     let k_crt: u64 = rsa_crt_limbs(k)
     let n0n: u64 = mont_n0inv(na[0])
@@ -876,21 +918,26 @@ priv fn rsa_crt_sign(secret: [u8], em: [u8], blind_seed: [u8; 32]) -> Vec<u8> fa
 
     // Full mod-n base blinding before any mod-p / mod-q reduction or Montgomery entry.
     let r_ok: u64 = rsa_ct_sample_blind_n(prk, na, rrn, n0n, kn_limbs, pa, rrp, n0p, qa, rrq, n0q, k_crt, mut r, mut r_p, mut r_q)
-    rsa_ct_blind_n_base(r, e_bytes, ema, na, kn_limbs, rrn, n0n, mut m_blind)
-    rsa_ct_inv_crt_mod_n(prk, r_p, r_q, pa, qa, qia, rrp, rrq, n0p, n0q, k_crt, kn_limbs, mut r_inv)
-    rsa_ct_mul_plain_mod(mut inv_check, r, r_inv, na, kn_limbs, rrn, n0n)
-    let inv_ok: u64 = rsa_ct_eq_bit(inv_check, one, kn_limbs)
+    rsa_ct_blind_n_pair(r, e_bytes, ema, na, kn_limbs, rrn, n0n, mut m_blind, mut unblind)
+    // `d - 1` modulo `p - 1` and `q - 1`. A valid `dp` or `dq` isn't zero.
+    let dp_low: u64 = rsa_ct_minus_one(mut dpa, k_crt)
+    let dq_low: u64 = rsa_ct_minus_one(mut dqa, k_crt)
+    let d_ok: u64 = (dp_low | dq_low) ^ 1
+    // `q * q_inv` is 1 modulo `p`, or the halves wouldn't fit together.
+    rsa_ct_mod_mont(mut qp, qa, k_crt, pa, k_crt, rrp, n0p)
+    rsa_ct_mul_plain_mod(mut qi_check, qp, qia, pa, k_crt, rrp, n0p)
+    let qi_ok: u64 = rsa_ct_eq_bit(qi_check, one, k_crt)
 
     rsa_ct_mod_mont(mut cp, m_blind, kn_limbs, pa, k_crt, rrp, n0p)
     rsa_ct_mod_mont(mut cq, m_blind, kn_limbs, qa, k_crt, rrq, n0q)
     rsa_ct_blind_exp_mod_p(mut m1, cp, dpa, pa, k_crt, rrp, n0p, prk, "rsa blind b dp")
     rsa_ct_blind_exp_mod_p(mut m2, cq, dqa, qa, k_crt, rrq, n0q, prk, "rsa blind b dq")
     rsa_ct_garner(mut s_blind, m1, m2, pa, qa, qia, rrp, n0p, k_crt, kn_limbs)
-    rsa_ct_mul_plain_mod(mut s, s_blind, r_inv, na, kn_limbs, rrn, n0n)
+    rsa_ct_mul_plain_mod(mut s, s_blind, unblind, na, kn_limbs, rrn, n0n)
 
     let n0p_ok: u64 = std.crypto.ct_is_zero_u64(pa[0].wrapping_mul(n0p) ^ 0xffffffffffffffffu64)
     let n0q_ok: u64 = std.crypto.ct_is_zero_u64(qa[0].wrapping_mul(n0q) ^ 0xffffffffffffffffu64)
-    let all_ok: u64 = (n0p_ok & n0q_ok & em_ok & r_ok & inv_ok).black_box()
+    let all_ok: u64 = (n0p_ok & n0q_ok & em_ok & r_ok & d_ok & qi_ok).black_box()
     if all_ok == 0 {
         fail BadSignature {}
     }

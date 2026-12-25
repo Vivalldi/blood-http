@@ -1,0 +1,32 @@
+/// What `tools/tls.patch` adds to the arithmetic under RSA signatures. Upstream's own tests of the
+/// package run in its repository.
+namespace bh.tls
+
+test "the 16-limb Montgomery functions match the general ones" {
+    let x: u64 = 0x9e37_79b9_7f4a_7c15
+    for round in 0u64..400u64 {
+        let n: [u64; 16] = [0; 16]; let a: [u64; 16] = [0; 16]; let b: [u64; 16] = [0; 16]
+        for i in 0u64..16u64 {
+            for v in 0u64..3u64 {
+                x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17)
+                // Limbs of all ones and all zeros too, which carry the farthest.
+                let limb = if x % 5 == round % 5 { 0u64 } else if x % 3 == round % 3 { std.u64.MAX } else { x }
+                if v == 0 { n[i] = limb } else if v == 1 { a[i] = limb } else { b[i] = limb }
+            }
+        }
+        n[0] = n[0] | 1; n[15] = n[15] | (1u64 << 63)
+        if round == 0 { for i in 0u64..16u64 { n[i] = std.u64.MAX } }
+        // Below `n`, up to `n - 1`.
+        if !mont_less(a, n, 16) || round % 7 == 0 { for i in 0u64..16u64 { a[i] = n[i] }; a[0] = a[0] - 1 }
+        let inv = mont_n0inv(n[0])
+        let t: [u64; 17] = [0; 17]; let w: [u64; 33] = [x; 33]
+        let want: [u64; 16] = [0; 16]; let got: [u64; 16] = [0; 16]
+        mont_mul_raw(mut t, a, b, n, 16, inv); mont_reduce(mut want, t, n, 16)
+        mont_mul16(mut w, a, b, n, inv); mont_reduce(mut got, w[16..33], n, 16)
+        assert mont_eq(want, got, 16)
+        mont_mul_raw(mut t, a, a, n, 16, inv); mont_reduce(mut want, t, n, 16)
+        for i in 0u64..33u64 { w[i] = x }
+        mont_sqr16(mut w, a, n, inv); mont_reduce(mut got, w[16..33], n, 16)
+        assert mont_eq(want, got, 16)
+    }
+}

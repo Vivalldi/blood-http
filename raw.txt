@@ -1,0 +1,24 @@
+rsa2 echo rate 780 cpu 53.04 us/req mean 131.5 p50 128.3 p99 253.9 bad 0 skip 0
+base echo rate 780 cpu 60.28 us/req mean 149.7 p50 138.3 p99 325.0 bad 0 skip 0
+END
+rsa2 echo rate 780 cpu 52.21 us/req mean 166.1 p50 129.2 p99 850.3 bad 0 skip 1
+base echo rate 780 cpu 57.35 us/req mean 142.2 p50 133.8 p99 346.3 bad 0 skip 0
+END
+rsa2 echo rate 780 cpu 52.38 us/req mean 145.5 p50 132.6 p99 408.8 bad 0 skip 0
+base echo rate 780 cpu 56.55 us/req mean 159.6 p50 143.0 p99 664.8 bad 0 skip 0
+END
+rsa2 echo rate 780 cpu 55.52 us/req mean 174.9 p50 152.5 p99 854.2 bad 0 skip 0
+base echo rate 780 cpu 62.00 us/req mean 157.9 p50 150.6 p99 334.9 bad 0 skip 0
+END
+rsa2 echo rate 780 cpu 48.30 us/req mean 133.9 p50 126.8 p99 278.1 bad 0 skip 0
+base echo rate 780 cpu 56.87 us/req mean 136.2 p50 130.2 p99 272.0 bad 0 skip 0
+END
+rsa2 echo rate 780 cpu 50.28 us/req mean 131.4 p50 124.9 p99 264.2 bad 0 skip 0
+base echo rate 780 cpu 53.21 us/req mean 122.8 p50 112.7 p99 258.0 bad 0 skip 0
+END
+rsa2 echo rate 780 cpu 47.58 us/req mean 130.0 p50 119.7 p99 293.0 bad 0 skip 0
+base echo rate 780 cpu 57.51 us/req mean 145.1 p50 135.9 p99 334.9 bad 0 skip 0
+END
+rsa2 echo rate 780 cpu 48.25 us/req mean 122.2 p50 114.6 p99 243.4 bad 0 skip 0
+base echo rate 780 cpu 54.25 us/req mean 144.6 p50 133.7 p99 348.2 bad 0 skip 0
+END
