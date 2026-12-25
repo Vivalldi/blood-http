@@ -3,7 +3,7 @@
   "language": "Blood",
   "type": "engine",
   "engine": "io_uring",
-  "description": "blood-http is an HTTP/1.1 and TLS 1.3 server library written in Blood on raw io_uring system calls: one process per CPU, multishot accept and receive into provided buffers, direct descriptors, and one system call per round. This entry is an ordinary application on it: a router, request and response values.",
+  "description": "blood-http is an HTTP/1.1 and TLS 1.3 server library written in Blood on raw io_uring system calls: one process per CPU, multishot accept and receive into provided buffers, and one system call per round, or a direct send when a round has a single event. This entry is an ordinary application on it: a router, request and response values.",
   "repo": "https://github.com/Vivalldi/blood-http",
   "enabled": true,
   "tests": [

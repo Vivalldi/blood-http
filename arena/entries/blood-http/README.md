@@ -22,11 +22,15 @@ and the build.
   slot. This is its default.
 - **JSON** is the library's own document model, `bh.Json`, not a separate published JSON library.
 - **TLS** is Blood's own `tls` package, so the server stays Blood throughout. Its authors call it early
-  pre-alpha and unaudited. Records are sealed in userspace. The library carries a copy with two patches, both
-  in its `tools/tls.patch`:
+  pre-alpha and unaudited. Records are sealed in userspace. The library carries a copy with these changes,
+  all in its `tools/tls.patch`:
   - a server may present a certificate that is marked as a CA, as the mounted one is; the package refuses to
     load it otherwise;
   - a server name that is not a valid host name is ignored instead of ending the handshake, because clients
-    such as wrk send an IP address there.
+    such as wrk send an IP address there;
+  - an RSA signature takes two private exponentiations instead of four. It is still computed on a blinded
+    message, in constant time, and checked before it is sent; the blinding is taken off with
+    `m * r^(e-1)` after raising to `d - 1`, which needs no inverse of `r`;
+  - the 1024-bit primes of an RSA-2048 key have a multiplication and a squaring of their own.
 
 `package.blood` pins the library to a commit, and `package.lock` pins what is in it.
