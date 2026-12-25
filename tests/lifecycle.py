@@ -1,6 +1,6 @@
 """Starts a server binary itself and checks deadlines, stopping, reloading, crashes and settings.
 usage: lifecycle.py BINARY   (ports 8080 and 8081 must be free; needs openssl)"""
-import os, re, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time
+import os, re, resource, select, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time
 BIN = sys.argv[1]; bad = 0
 G = b"GET /baseline11?a=%d&b=1 HTTP/1.1\r\nHost: x\r\n\r\n"
 def ck(name, ok, info=''):
@@ -25,9 +25,10 @@ def eof(s):
     except TimeoutError: return 99
     return time.time() - t
 class Server:
-    def __init__(self, **env):
+    def __init__(self, files=0, **env):
         self.err = tempfile.TemporaryFile()
-        self.p = subprocess.Popen([BIN], env={**os.environ, **{'BH_' + k: str(v) for k, v in env.items()}}, stderr=self.err)
+        self.p = subprocess.Popen([BIN], env={**os.environ, **{'BH_' + k: str(v) for k, v in env.items()}}, stderr=self.err,
+            preexec_fn=(lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (files, files))) if files else None)
         for _ in range(100):
             try: con().close(); break
             except OSError: time.sleep(.05)
@@ -113,6 +114,29 @@ oks = 0
 for i in range(60):
     s = con(wait=2); s.sendall(G % i); oks += rd(s).endswith(b'%d' % (i + 1)); s.close()
 ck('  and answers', oks == 60, oks); v.stop(); shutil.rmtree(d)
+
+# Running out of room
+def answered(s):
+    s.settimeout(.1)
+    try: return bool(s.recv(4096))
+    except TimeoutError: return False
+def cpu(pid): return int(open(f'/proc/{pid}/schedstat').read().split()[0]) / 1e9
+for name, env, least, most in (('the connection limit', {'CONNECTIONS': 3}, 3, 3), ('the descriptor limit', {'files': 48}, 20, 47)):
+    v = Server(WORKERS=1, **env); time.sleep(.2)
+    a = [con() for _ in range(60)]
+    for s in a: s.sendall(G % 1)
+    time.sleep(.3); left = [s for s in a if not answered(s)]; served = len(a) - len(left)
+    ck(f'{name} holds', least <= served <= most, served)
+    t = cpu(v.kids()[0]); time.sleep(.5); t = cpu(v.kids()[0]) - t; ck('  without spinning', t < .1, t)
+    # Each one that closes lets the next in, to the last.
+    for s in a:
+        if s not in left: s.close()
+    for _ in range(60):
+        done = [s for s in left if select.select([s], [], [], .05)[0]]
+        left = [s for s in left if s not in done]
+        for s in done: s.close()
+        if not left: break
+    ck('  and the others get their turn', not left, len(left)); v.stop()
 
 # Settings
 for env, word in (({'PORT': 'x'}, 'BH_PORT'), ({'CERT': '/none'}, 'certificate'), ({'ADDRESS': '1.2.3'}, 'not an address'), ({'IDLE_MS': '0'}, 'times go')):

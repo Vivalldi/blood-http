@@ -29,7 +29,8 @@ pub struct TlsHost {
     /// Entry of `conns` by connection slot, and the entries nobody uses.
     priv index: Vec<u32> = []
     priv idle: Vec<u32> = []
-    /// Input after decryption.
+    /// Input on its way through decryption, and after it.
+    priv cipher: std.bytes.Bytes
     priv plain: std.bytes.Bytes
     /// Records of small responses, swapped every round like the engine's `small`.
     priv sealed: std.bytes.Bytes
@@ -56,6 +57,7 @@ pub fn TlsHost.new(move server: Option<bh.tls.TlsServer>) -> TlsHost needs { Sys
     let room = if on { SEALED_BYTES } else { 0 }
     TlsHost {
         server
+        cipher: std.bytes.Bytes.with_capacity(65_536)
         plain: std.bytes.Bytes.with_capacity(65_536)
         sealed: std.bytes.Bytes.with_capacity(room)
         sealed_prev: std.bytes.Bytes.with_capacity(room)
@@ -150,8 +152,14 @@ pub fn Worker.seal_out(mut w: Worker, slot: u64) needs { Sys } {
         w.tls.conns[i].seal(w.wire.view_of(), bye, mut w.tls.sealed)
         let end = w.tls.sealed.len()
         if end == start { return }
+        if w.lone {
+            w.conns[slot].round = w.round
+            w.send_now(slot, addr(mut w.tls.sealed) + start, end - start)
+            w.tls.sealed.truncate(start)
+            return
+        }
         w.tls.sealed.resize((end + 15) & ~15u64, 0)
-        w.ring.push(OP_SEND | ((FIXED | QUIET) << 8), slot, 0, addr(mut w.tls.sealed) + start, end - start, SEND_NOW,
+        w.ring.push(OP_SEND | (QUIET << 8), slot, 0, addr(mut w.tls.sealed) + start, end - start, SEND_NOW,
             tag(T_SMALL_TLS, slot | ((start >> 4) << 24) | ((end - start) << 42)), 0)
         w.conns[slot].round = w.round
         return
@@ -187,14 +195,18 @@ pub fn Worker.tls_flush(mut w: Worker, slot: u64) needs { Sys } {
     w.seal_out(slot)
 }
 
-/// Ciphertext from the socket.
+/// Ciphertext from the socket: `n` bytes at `from` in the receive buffers.
 @overflow(wrap)
-pub fn Worker.tls_input(mut w: Worker, slot: u64, p: u64, n: u64) needs { Raw, Sys } {
+pub fn Worker.tls_input(mut w: Worker, slot: u64, from: u64, n: u64) needs { Raw, Sys } {
     if w.conns[slot].flags & CLOSING != 0 { return }
     let i = w.tls.at(slot)
-    append(mut w.tls.conns[i].rx, p, n)
+    w.tls.cipher.clear()
+    w.tls.cipher.push_bytes(w.tls.conns[i].rx.view_of())
+    w.tls.cipher.push_bytes(w.ring.store.view_range(from, from + n))
     w.tls.plain.clear()
-    let alive = w.tls.conns[i].read(mut w.tls.plain)
+    let alive = w.tls.conns[i].read(mut w.tls.cipher, mut w.tls.plain)
+    w.tls.conns[i].rx.clear()
+    w.tls.conns[i].rx.push_bytes(w.tls.cipher.view_of())
     let len = w.tls.plain.len()
     if len > 0 {
         w.input(slot, addr(mut w.tls.plain), len)
@@ -204,12 +216,12 @@ pub fn Worker.tls_input(mut w: Worker, slot: u64, p: u64, n: u64) needs { Raw, S
 }
 
 /// Takes every complete record out of `rx`. False once the connection failed or the peer is done.
-pub fn TlsConn.read(mut t: TlsConn, mut plain: std.bytes.Bytes) -> bool {
+pub fn TlsConn.read(mut t: TlsConn, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes) -> bool {
     if t.state is .Shaking { .. } {
         let state = std.mem.replace<TlsState>(mut t.state, TlsState.Gone)
         match state {
             .Shaking { hs } => {
-                match hs.step(mut t.rx, mut t.tx) catch { _ => return false } {
+                match hs.step(mut rx, mut t.tx) catch { _ => return false } {
                     .NeedMore { hs: next } => { t.set(TlsState.Shaking { hs: next }); return true }
                     .Established { session, .. } => { t.session.push_linear(move session); t.set(TlsState.Open) }
                 }
@@ -219,7 +231,7 @@ pub fn TlsConn.read(mut t: TlsConn, mut plain: std.bytes.Bytes) -> bool {
     }
     if !(t.state is .Open) { return false }
     while true {
-        match t.session[0].open(mut t.rx, mut plain, mut t.tx) catch { _ => return false } {
+        match t.session[0].open(mut rx, mut plain, mut t.tx) catch { _ => return false } {
             .NeedMore => return true
             .PeerClosed => return false
             _ => {}

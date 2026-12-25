@@ -3,12 +3,16 @@
 /// plain loads and stores are enough.
 namespace bh
 
+/// Receive buffers there are, and the fewest the kernel gets at a time. It fills them in turn, so the
+/// fewer it has, the likelier the next one is still in the CPU's cache.
 priv const RECV_BUFS: u64 = 256
+priv const RECV_LEAST: u64 = 16
 priv const RECV_BYTES: u64 = 32768
 priv const SQ_ENTRIES: u64 = 4096
 priv const CQ_ENTRIES: u64 = 16384
 
 priv const OP_POLL: u64 = 6
+priv const OP_TIMEOUT: u64 = 11
 priv const OP_ACCEPT: u64 = 13
 priv const OP_CANCEL: u64 = 14
 priv const OP_CLOSE: u64 = 19
@@ -16,7 +20,6 @@ priv const OP_SEND: u64 = 26
 priv const OP_RECV: u64 = 27
 priv const OP_SHUTDOWN: u64 = 34
 
-priv const FIXED: u64 = 1
 priv const PICK_BUF: u64 = 0x20
 priv const QUIET: u64 = 0x40
 
@@ -38,15 +41,25 @@ pub struct Ring {
     priv cq_tail: u64 = 0
     priv cq_mask: u64 = 0
     priv cqes: u64 = 0
+    /// The receive buffers, and their address.
+    priv store: std.bytes.Bytes
     priv bufs: u64 = 0
+    /// Buffers the kernel doesn't have, how many it should have, and how many of those that come back
+    /// to keep for that.
+    priv spare: Vec<u64> = []
+    priv lent: u64 = 0
+    priv excess: u64 = 0
+    /// Buffers returned in this round, and the most in any since `fit_bufs`.
+    priv returned: u64 = 0
+    priv busiest: u64 = 0
     priv buf_ring: u64 = 0
     priv buf_tail: u64 = 0
     priv args: u64 = 0
 }
 
-/// Opens the ring, a sparse direct-descriptor table of `files` slots and the receive buffers.
+/// Opens the ring and the receive buffers.
 @overflow(wrap)
-pub fn Ring.open(files: u64) -> Option<Ring> needs { Sys } {
+pub fn Ring.open() -> Option<Ring> needs { Sys } {
     let page = pages(8192)
     // CQSIZE | SUBMIT_ALL | COOP_TASKRUN | SINGLE_ISSUER | DEFER_TASKRUN | NO_SQARRAY
     let flags: u32 = 0x13188
@@ -86,15 +99,13 @@ pub fn Ring.open(files: u64) -> Option<Ring> needs { Sys } {
         cq_mask: cq_n - 1
         cqes: base + r32(page + 100).to_u64()
         args: page + 4096
+        store: std.bytes.Bytes.zeroed(RECV_BUFS * RECV_BYTES)
     }
     let reg = page + 4096 + 256
-    // FILES2, sparse.
-    w64(reg, files | (1 << 32))
-    if Sys.sc(427, r.fd, 13, reg, 32, 0, 0) < 0 { return .None }
     // PBUF_RING, group 0. Some Ubuntu 6.8 kernels want a nonzero reserved word (LP 2162843).
     r.buf_ring = pages(RECV_BUFS * 16)
-    r.bufs = pages(RECV_BUFS * RECV_BYTES)
-    if r.buf_ring == 0 || r.bufs == 0 { return .None }
+    r.bufs = addr(mut r.store)
+    if r.buf_ring == 0 { return .None }
     for i in 0..8 { w64(reg + i * 8, 0) }
     w64(reg, r.buf_ring)
     w32(reg + 8, RECV_BUFS.to_u32())
@@ -102,7 +113,8 @@ pub fn Ring.open(files: u64) -> Option<Ring> needs { Sys } {
         w64(reg + 32, 1)
         if Sys.sc(427, r.fd, 22, reg, 1, 0, 0) < 0 { return .None }
     }
-    for i in 0..RECV_BUFS { r.give_buf(i) }
+    for i in 0..RECV_BUFS { r.spare.push(RECV_BUFS - 1 - i) }
+    r.lend(RECV_LEAST)
     r.publish_bufs()
     // RING_FDS: enter by registered index, which skips a descriptor lookup.
     w64(reg, 0xffff_ffff)
@@ -114,9 +126,40 @@ pub fn Ring.open(files: u64) -> Option<Ring> needs { Sys } {
     .Some(r)
 }
 
-/// Returns receive buffer `id` to the kernel at the next `publish_bufs`.
+/// Takes back receive buffer `id`, for the kernel unless it has enough.
 @inline(always) @overflow(wrap)
 pub fn Ring.give_buf(mut r: Ring, id: u64) needs { Sys } {
+    r.returned += 1
+    if r.excess > 0 { r.excess -= 1; r.spare.push(id); return }
+    r.hand_over(id)
+}
+
+/// Lets the kernel have up to `n` more receive buffers.
+@overflow(wrap)
+pub fn Ring.lend(mut r: Ring, n: u64) needs { Sys } {
+    let kept = std.num.min(n, r.excess)
+    r.excess -= kept
+    let more = std.num.min(n - kept, r.spare.len())
+    for i in 0..more {
+        r.hand_over(r.spare[r.spare.len() - 1])
+        r.spare.truncate(r.spare.len() - 1)
+    }
+    r.lent += kept + more
+}
+
+/// Now and then: asks for buffers back if the rounds since the last time used few of them.
+@overflow(wrap)
+pub fn Ring.fit_bufs(mut r: Ring) {
+    let enough = std.num.max(r.busiest * 2, RECV_LEAST)
+    r.busiest = 0
+    if r.lent < enough * 2 { return }
+    r.excess += r.lent - enough
+    r.lent = enough
+}
+
+/// The kernel gets receive buffer `id` at the next `publish_bufs`.
+@inline(always) @overflow(wrap)
+pub fn Ring.hand_over(mut r: Ring, id: u64) needs { Sys } {
     let e = r.buf_ring + (r.buf_tail & (RECV_BUFS - 1)) * 16
     // The first entry's last two bytes are the ring's tail.
     w64(e, r.bufs + id * RECV_BYTES)
@@ -125,8 +168,13 @@ pub fn Ring.give_buf(mut r: Ring, id: u64) needs { Sys } {
     r.buf_tail += 1
 }
 
+/// Ends a round's returns.
 @inline(always)
-pub fn Ring.publish_bufs(r: Ring) needs { Sys } { w16(r.buf_ring + 14, r.buf_tail.to_u16()) }
+pub fn Ring.publish_bufs(mut r: Ring) needs { Sys } {
+    if r.returned > r.busiest { r.busiest = r.returned }
+    r.returned = 0
+    w16(r.buf_ring + 14, r.buf_tail.to_u16())
+}
 
 /// Queues one entry, submitting first if the queue is full.
 @inline @overflow(wrap)
@@ -146,6 +194,15 @@ pub fn Ring.flush(mut r: Ring) needs { Sys } {
         let _ = Sys.sc(426, r.fd, (r.tail - r32(r.sq_head)).to_u64(), 0, r.enter_flags, 0, 0)
     }
     r.head = r32(r.sq_head)
+}
+
+/// Queues a completion tagged `ud` for `ns` nanoseconds from now. One at a time: the kernel reads
+/// when from memory they share, at the next `enter`.
+@overflow(wrap)
+pub fn Ring.alarm(mut r: Ring, ns: u64, ud: u64) needs { Sys } {
+    w64(r.args + 128, ns / 1_000_000_000)
+    w64(r.args + 136, ns % 1_000_000_000)
+    r.push(OP_TIMEOUT, 0xffff_ffff, 0, r.args + 128, 1, 0, ud, 0)
 }
 
 /// Submits everything queued and waits for `min` completions, at most `wait_ns` if it isn't MAX.

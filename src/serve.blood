@@ -423,7 +423,7 @@ priv fn work(plan: Plan, seat: u64, stop: u64) needs { Raw, Sys } {
         w64(mask + (cpu >> 6) * 8, 1u64 << (cpu & 63))
         let _ = Sys.sc(203, 0, 1024, mask, 0, 0, 0)
     }
-    let ring = match Ring.open(plan.slots) {
+    let ring = match Ring.open() {
         .Some(r) => r
         .None => { Sys.exit(4); return }
     }
@@ -436,6 +436,7 @@ priv fn work(plan: Plan, seat: u64, stop: u64) needs { Raw, Sys } {
     let settings = plan.settings.clone()
     let w = Worker {
         ring
+        most: plan.slots
         listener: if plan.listeners.is_empty() { 0 } else { plan.listeners[seat] }
         tls_listener: if plan.tls_listeners.is_empty() { 0 } else { plan.tls_listeners[seat] }
         free: pages(4096)

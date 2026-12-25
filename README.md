@@ -102,7 +102,10 @@ the router and the values between, and gives up their convenience. `arena/src/tu
 
 - **One process per CPU**, sharing nothing but counters. A supervisor owns the listening sockets.
 - **One system call per round.** Accepts and receives are multishot, receives land in provided buffers,
-  sockets are direct descriptors, and everything a round produces goes in with the next wait.
+  and everything a round produces goes in with the next wait. A round with a single event sends its
+  response by itself: with nothing to batch it with, a trip through the ring only costs more.
+- **Few receive buffers** are with the kernel at a time, as many as recent rounds needed, so that input
+  lands in memory the CPU still has in its cache.
 - **Small responses leave side by side** in quiet sends without a completion. Pipelined ones share a send.
 - **Raw memory stays at the kernel's edge.** Whole blocks are copied in and out of shared buffers in
   `src/mem.blood`. Parsing, routing, JSON and connection state use ordinary checked memory.

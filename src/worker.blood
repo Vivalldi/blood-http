@@ -51,6 +51,8 @@ priv const SMALL_BYTES: u64 = 1 << 20
 priv const LARGE_MARK: u64 = 65_536
 /// Input looked at in one go, unless a request is longer.
 priv const WINDOW: u64 = 65_536
+/// Connections short of the limit at which they are accepted one at a time.
+priv const NEAR: u64 = 4096
 
 // Completion tags, in the top byte of `user_data`.
 priv const T_ACCEPT: u64 = 1
@@ -61,6 +63,7 @@ priv const T_LARGE: u64 = 5
 priv const T_IGNORE: u64 = 6
 priv const T_SMALL_TLS: u64 = 7
 priv const T_DRAIN: u64 = 8
+priv const T_ALARM: u64 = 9
 
 @derive(Copy)
 priv struct Conn {
@@ -86,6 +89,8 @@ pub struct Worker {
     priv tls_listener: u64
     /// Listeners whose accept stopped because the descriptor table is full.
     priv accept_off: u64 = 0
+    /// The most connections there may be.
+    priv most: u64
     /// Free buffers by class, singly linked through their first word.
     priv free: u64
     priv slab: u64 = 0
@@ -96,6 +101,10 @@ pub struct Worker {
     priv small_prev: u64
     priv small_n: u64 = 0
     priv round: u16 = 1
+    /// Whether the round has a single event, so that nothing can go in with its response.
+    priv lone: bool = false
+    /// Whether the kernel got more receive buffers this round.
+    priv lent: bool = false
     /// Connections put off to the next round.
     priv again: Vec<u32> = []
     /// The request being answered, as positions in `request.rx`, which is a copy of the input it came in.
@@ -109,6 +118,8 @@ pub struct Worker {
     priv now: u32 = 0
     priv second: u64 = 0
     priv next_sweep: u64 = 0
+    /// Whether the ring will wake the worker for it. That is cheaper than a time limit on every wait.
+    priv alarmed: bool = false
     /// Connections open, and one past the highest slot any has had.
     priv live: u64 = 0
     priv top: u64 = 0
@@ -175,15 +186,17 @@ priv fn tag(t: u64, low: u64) -> u64 { (t << 56) | low }
 pub fn Worker.arm_accept(mut w: Worker, t: u64) needs { Sys } {
     if w.draining { return }
     w.accepting |= t
-    // Multishot, into any free direct descriptor.
+    // Multishot, except where that could go far over the limit: it takes all there are at once.
+    let multi = if w.live + NEAR < w.most { 1u64 << 16 } else { 0 }
     let fd = if t == T_ACCEPT { w.listener } else { w.tls_listener }
-    w.ring.push(OP_ACCEPT | (1 << 16), fd, 0, 0, 0, 0, tag(t, 0), 0xffff_ffff)
+    // SOCK_CLOEXEC
+    w.ring.push(OP_ACCEPT | multi, fd, 0, 0, 0, 0x8_0000, tag(t, 0), 0)
 }
 
 @inline
 pub fn Worker.arm_recv(mut w: Worker, slot: u64) needs { Sys } {
     // Multishot into provided buffers, polling first: an armed socket is usually still empty.
-    w.ring.push(OP_RECV | ((FIXED | PICK_BUF) << 8) | (3 << 16), slot, 0, 0, 0, 0, tag(T_RECV, slot), 0)
+    w.ring.push(OP_RECV | (PICK_BUF << 8) | (3 << 16), slot, 0, 0, 0, 0, tag(T_RECV, slot), 0)
 }
 
 /// Notes that the connection starts doing something else, which gives it a new deadline.
@@ -199,7 +212,7 @@ pub fn Worker.close(mut w: Worker, slot: u64) needs { Sys } {
     w.conns[slot] = Conn {}
     w.live -= 1
     w64(w.stats + S_LIVE, w.live)
-    w.ring.push(OP_CLOSE | (QUIET << 8), 0, 0, 0, 0, 0, tag(T_IGNORE, slot), slot + 1)
+    w.ring.push(OP_CLOSE | (QUIET << 8), slot, 0, 0, 0, 0, tag(T_IGNORE, slot), 0)
     if w.accept_off != 0 {
         if w.accept_off & T_ACCEPT != 0 { w.arm_accept(T_ACCEPT) }
         if w.accept_off & T_ACCEPT_TLS != 0 { w.arm_accept(T_ACCEPT_TLS) }
@@ -232,7 +245,7 @@ pub fn Worker.cancel_recv(mut w: Worker, slot: u64) needs { Sys } {
 
 /// Ends the connection in both directions. Whatever is under way on it fails, and that closes it.
 pub fn Worker.cut(mut w: Worker, slot: u64) needs { Sys } {
-    w.ring.push(OP_SHUTDOWN | ((FIXED | QUIET) << 8), slot, 0, 0, 2, 0, tag(T_IGNORE, slot), 0)
+    w.ring.push(OP_SHUTDOWN | (QUIET << 8), slot, 0, 0, 2, 0, tag(T_IGNORE, slot), 0)
 }
 
 /// Begins to close a connection that has sent its last response.
@@ -246,7 +259,7 @@ pub fn Worker.leave(mut w: Worker, slot: u64) needs { Sys } {
         w.arm_recv(slot)
     }
     w.touch(slot)
-    w.ring.push(OP_SHUTDOWN | ((FIXED | QUIET) << 8), slot, 0, 0, 1, 0, tag(T_IGNORE, slot), 0)
+    w.ring.push(OP_SHUTDOWN | (QUIET << 8), slot, 0, 0, 1, 0, tag(T_IGNORE, slot), 0)
 }
 
 /// Sends what the connection's handlers wrote.
@@ -255,10 +268,13 @@ pub fn Worker.finish_out(mut w: Worker, slot: u64) needs { Sys } {
     if w.conns[slot].flags & SECURE != 0 { w.seal_out(slot); return }
     let n = w.wire.len()
     if n == 0 { return }
-    if n <= SMALL_MAX && w.small_n + n <= SMALL_BYTES {
+    if w.lone && n <= SMALL_MAX {
+        w.conns[slot].round = w.round
+        w.send_now(slot, addr(mut w.wire), n)
+    } else if n <= SMALL_MAX && w.small_n + n <= SMALL_BYTES {
         let to = w.small + w.small_n
         let _ = Sys.put(to, w.wire.view_of(), n)
-        w.ring.push(OP_SEND | ((FIXED | QUIET) << 8), slot, 0, to, n, SEND_NOW,
+        w.ring.push(OP_SEND | (QUIET << 8), slot, 0, to, n, SEND_NOW,
             tag(T_SMALL, slot | ((w.small_n >> 4) << 24) | (n << 42)), 0)
         w.small_n += (n + 15) & ~15u64
         w.conns[slot].round = w.round
@@ -269,6 +285,18 @@ pub fn Worker.finish_out(mut w: Worker, slot: u64) needs { Sys } {
     }
 }
 
+/// Sends the `n` bytes at `p` without the ring, which takes less than a trip through it when there is
+/// nothing to batch the send with. Only what the socket has no room for goes to the ring.
+@overflow(wrap)
+pub fn Worker.send_now(mut w: Worker, slot: u64, p: u64, n: u64) needs { Sys } {
+    let res = Sys.sc(44, slot, p, n, SEND_NOW, 0, 0)
+    let done = if res > 0 { res.to_u64() } else { 0 }
+    if done >= n { return }
+    let b = w.take(n - done)
+    let _ = Sys.cpy(b + B_DATA, p + done, n - done)
+    w.send_buf(slot, b, b + B_DATA, n - done)
+}
+
 /// Sends `[from, from + n)` out of buffer `b`, which the connection holds until it is gone.
 @overflow(wrap)
 pub fn Worker.send_buf(mut w: Worker, slot: u64, b: u64, from: u64, n: u64) needs { Sys } {
@@ -276,7 +304,7 @@ pub fn Worker.send_buf(mut w: Worker, slot: u64, b: u64, from: u64, n: u64) need
     w.conns[slot].tx = b
     w.conns[slot].flags = w.conns[slot].flags | SENDING
     w.touch(slot)
-    w.ring.push(OP_SEND | (FIXED << 8), slot, 0, from, n, SEND_ALL, tag(T_LARGE, slot), 0)
+    w.ring.push(OP_SEND, slot, 0, from, n, SEND_ALL, tag(T_LARGE, slot), 0)
 }
 
 /// Puts the connection off to the next round.
@@ -439,7 +467,7 @@ pub fn Worker.on_recv(mut w: Worker, slot: u64, res: i32, flags: u32) needs { Ra
     if res > 0 {
         let id = (flags >> 16).to_u64()
         let p = w.ring.bufs + id * RECV_BYTES
-        if w.conns[slot].flags & SECURE != 0 { w.tls_input(slot, p, res.to_u64()) }
+        if w.conns[slot].flags & SECURE != 0 { w.tls_input(slot, id * RECV_BYTES, res.to_u64()) }
         else { w.input(slot, p, res.to_u64()) }
         w.ring.give_buf(id)
         if flags & 2 != 0 { return }
@@ -456,7 +484,8 @@ pub fn Worker.on_recv(mut w: Worker, slot: u64, res: i32, flags: u32) needs { Ra
         return
     }
     if res == -105 && f & CLOSING == 0 {
-        // Every buffer was in use; this round gives them back.
+        // Every buffer was in use. This round gives them back, and there will be more.
+        if !w.lent { w.lent = true; w.ring.lend(w.ring.lent) }
         w.arm_recv(slot)
         return
     }
@@ -516,9 +545,14 @@ pub fn Worker.on_accept(mut w: Worker, t: u64, res: i32, flags: u32) needs { Sys
         if t == T_ACCEPT_TLS { w.tls.open(slot) }
         w.arm_recv(slot)
     }
-    if flags & 2 != 0 { return }
+    if flags & 2 != 0 {
+        // Close to the limit: one at a time from here.
+        if w.live + NEAR >= w.most { w.ring.push(OP_CANCEL, 0xffff_ffff, 0, tag(t, 0), 0, 0, tag(T_IGNORE, 0), 0) }
+        return
+    }
     w.accepting &= ~t
-    if res == -23 { w.accept_off |= t } else { w.arm_accept(t) }
+    // At the limit, or out of descriptors: the next connection to close makes room.
+    if w.live >= w.most || (w.live > 0 && (res == -23 || res == -24)) { w.accept_off |= t } else { w.arm_accept(t) }
 }
 
 /// Puts the response to `w.req` off for `ms` milliseconds. [[Raw.due]] then gets `value` and writes
@@ -635,7 +669,11 @@ pub fn Worker.run(mut w: Worker, stop: u64) needs { Raw, Sys } {
             w.ring.enter(0, std.u64.MAX)
         } else {
             let next = w.timers.next()
-            if w.live > 0 { next = std.num.min(next, w.next_sweep) }
+            if w.live > 0 && !w.alarmed {
+                let now = std.perf.now_ns()
+                w.ring.alarm(if w.next_sweep > now { w.next_sweep - now } else { 0 }, tag(T_ALARM, 0))
+                w.alarmed = true
+            }
             if next == std.u64.MAX {
                 w.ring.enter(1, std.u64.MAX)
             } else {
@@ -651,12 +689,14 @@ pub fn Worker.run(mut w: Worker, stop: u64) needs { Raw, Sys } {
         w.small = other
         w.small_n = 0
         if w.tls_listener != 0 { w.tls.flip() }
+        w.lent = false
         w.round += 1
         if w.round == 0 { w.round = 1 }
 
         let cqe: [u64; 2] = [0, 0]
         let head = r32(w.ring.cq_head)
         let tail = r32(w.ring.cq_tail)
+        w.lone = tail - head == 1
         while head != tail {
             let e = w.ring.cqes + (head.to_u64() & w.ring.cq_mask) * 16
             let _ = Sys.get64(mut cqe, e, 16)
@@ -671,6 +711,7 @@ pub fn Worker.run(mut w: Worker, stop: u64) needs { Raw, Sys } {
             else if t == T_SMALL_TLS { w.on_small(ud, res, addr(mut w.tls.sealed_prev)) }
             else if t <= T_ACCEPT_TLS { w.on_accept(t, res, flags) }
             else if t == T_DRAIN { w.drain() }
+            else if t == T_ALARM { w.alarmed = false }
         }
         w32(w.ring.cq_head, head)
         if !w.again.is_empty() { w.on_again() }
@@ -678,6 +719,7 @@ pub fn Worker.run(mut w: Worker, stop: u64) needs { Raw, Sys } {
         if now >= w.next_sweep {
             w.sweep()
             w.next_sweep = now + SWEEP_NS
+            w.ring.fit_bufs()
         }
     }
 }
