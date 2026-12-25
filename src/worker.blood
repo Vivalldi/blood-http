@@ -83,7 +83,7 @@ priv struct Conn {
 
 pub struct Worker {
     priv ring: Ring
-    /// By direct descriptor. The kernel hands out the lowest free one, so this grows as needed.
+    /// By descriptor. The kernel hands out the lowest free one, so this grows as needed.
     priv conns: Vec<Conn> = []
     priv listener: u64
     priv tls_listener: u64
