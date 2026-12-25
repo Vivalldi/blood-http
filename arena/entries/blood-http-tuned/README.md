@@ -20,7 +20,7 @@ and the build.
   default of 1 MiB, so that a chunked 1 MiB body has room to spare. The other settings are the library's
   defaults, its timeouts included.
 - **Limits**: the library raises the soft descriptor limit to the hard one, since every connection takes a
-  slot. This is its default.
+  descriptor. This is its default.
 - **JSON** is the library's own document model, `bh.Json`, not a separate published JSON library.
 - **TLS** is Blood's own `tls` package, so the server stays Blood throughout. Its authors call it early
   pre-alpha and unaudited. Records are sealed in userspace. The library carries a copy with these changes,
