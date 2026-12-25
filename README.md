@@ -131,6 +131,7 @@ the router and the values between, and gives up their convenience. `arena/src/tu
 ```sh
 blood test                                               # parser, JSON, timers, dates
 blood build arena.standard.main -o bin/standard --lto full --opt 3
+python3 tests/delay.py bin/standard                      # a delay counts from when its handler ran
 python3 tests/lifecycle.py bin/standard                  # deadlines, stopping, reloading, crashes
 ./bin/standard & python3 tests/plain.py; python3 tests/secure.py    # needs /certs and /data
 ```

@@ -1,7 +1,7 @@
 /// Deadlines for deferred responses: a binary heap, and one wait in the ring for the first.
 ///
-/// New delays collect in `pending` while a round's requests run. Their clock starts when the round
-/// ends, which is after every one of those handlers had its request, so none ends early.
+/// New delays collect in `pending` while a round's requests run. Their clock starts when the last of
+/// those handlers is done, read again then: the time the round began would end them early.
 namespace bh
 
 @derive(Copy)

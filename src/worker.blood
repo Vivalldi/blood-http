@@ -715,7 +715,8 @@ pub fn Worker.run(mut w: Worker, stop: u64) needs { Raw, Sys } {
         }
         w32(w.ring.cq_head, head)
         if !w.again.is_empty() { w.on_again() }
-        w.on_time(now)
+        // A delay counts from when its handler had the request, which is later than `now`.
+        w.on_time(if w.timers.pending.is_empty() { now } else { std.perf.now_ns() })
         if now >= w.next_sweep {
             w.sweep()
             w.next_sweep = now + SWEEP_NS
